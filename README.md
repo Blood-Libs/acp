@@ -1,7 +1,7 @@
 # `acp` — Agent Client Protocol SDK for Blood (v0.0.26)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/acp@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/acp@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood, zero-`unsafe`, capability-free (`caps: []`), WASM-ready, sans-I/O implementation of the **Agent Client Protocol (ACP v1)** — a clean-room Blood port of [`agentclientprotocol/rust-sdk`](https://github.com/agentclientprotocol/rust-sdk) following the sans-I/O architecture of Blood's official `pkg/mcp` and `pkg/jsonrpc`.
@@ -112,24 +112,25 @@ The following `rust-sdk` / experimental items are intentionally outside the pure
 - **ACP v2 preview & unstable RFDs:** ACP v2 draft wire types, proxy conductor chains, and experimental RFD extensions (elicitation, quota/usage limits, LLM providers, cursor pagination helpers, subagent routing, MCP-over-ACP message tunnelling) are not part of stable ACP v1 and can be transported today via `ExtRequest`/`ExtNotification` (`_`-prefixed methods).
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `agent-client-protocol-schema` 1.26.1 + `serde_json` using identical fixtures, identical FNV-1a 64-bit output checksums (`1982380804412112049`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `agent-client-protocol-schema` 1.26.1 + `serde_json` using identical fixtures, identical FNV-1a 64-bit output checksums (`1982380804412112049`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Decode 600 ACP v1 JSON-RPC NDJSON frames (157 KiB: `initialize`, `session/new`, `session/prompt`, `session/update`, `fs/read_text_file`, `request_permission`), re-encode, and verify typed roundtrip.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 1.063 ms/call | 1.578 ms/call | **Blood 1.48× faster** |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 3004 KiB | 3296 KiB | -9% |
-| **Native ELF binary** (stripped release) | 1090.3 KiB | 1434.4 KiB | -24% |
-| **Release build time** (cold) | 5.6s | 46.1s | 8.2× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 1.734 ms/call | 2.216 ms/call | **Blood 1.28× faster** |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 1091.2 KiB / **259.5 KiB** | 1006.7 KiB / 295.0 KiB | -12% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 516.9 KiB / **169.8 KiB** | 662.2 KiB / 222.0 KiB | -24% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0` (3.59s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.867 ms/call | 1.569 ms/call | **Blood 1.81× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `1.063 ms` → **`0.867 ms`** | — | **1.23× faster** (1.18× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 3020 KiB | 3300 KiB | -8% |
+| **Native ELF binary** (stripped release) | 1156.5 KiB | 1434.4 KiB | -19% |
+| **Release build time** (cold) | 5.4s | 46.1s | 8.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.464 ms/call | 2.321 ms/call | **Blood 1.59× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 1236.9 KiB / **269.4 KiB** | 1006.7 KiB / 295.0 KiB | -9% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 510.7 KiB / **169.3 KiB** | 662.2 KiB / 222.0 KiB | -24% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0` (3.70s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Blood beats Rust on both Native (1.48×) and WASM32 (1.28×), with 24% smaller native ELF and `wasm-opt -Oz` gzipped WASM (`169.8 KiB` vs `222.0 KiB`), 9% lower RSS, and 8× faster cold compile.
+> **Honest note:** In `v0.2.0`, in-place tagged object encoding (`encode_*_typed_into`) and zero-copy `LineFramer` widened Blood's lead to **1.81× faster natively** and **1.59× faster in WASM32**, with 19% smaller ELF, 24% smaller `Oz` gzipped WASM, and 8% lower RSS.
 <!-- blood-libs:benchmarks:end -->
 
 ## License
