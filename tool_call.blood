@@ -287,19 +287,43 @@ priv struct ToolCallWire {
 
 impl std.Json for ToolCall {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        let w = ToolCallWire {
-            tool_call_id: x.tool_call_id.clone(),
-            title: x.title.clone(),
-            name: x.name.clone(),
-            kind: if x.kind is .Other { .None } else { .Some(x.kind) },
-            status: if x.status is .Pending { .None } else { .Some(x.status) },
-            content: x.content.clone(),
-            locations: x.locations.clone(),
-            raw_input: x.raw_input.clone(),
-            raw_output: x.raw_output.clone(),
-            meta: x.meta.clone(),
+        std.json.put(mut out, mut at, "{\"toolCallId\":")
+        std.json.put_str(mut out, mut at, x.tool_call_id)
+        std.json.put(mut out, mut at, ",\"title\":")
+        std.json.put_str(mut out, mut at, x.title)
+        if x.name is .Some(n) {
+            std.json.put(mut out, mut at, ",\"name\":")
+            std.json.put_str(mut out, mut at, n)
         }
-        std.Json.to_json(w, mut out, mut at)
+        if !(x.kind is .Other) {
+            std.json.put(mut out, mut at, ",\"kind\":")
+            std.Json.to_json(x.kind, mut out, mut at)
+        }
+        if !(x.status is .Pending) {
+            std.json.put(mut out, mut at, ",\"status\":")
+            std.Json.to_json(x.status, mut out, mut at)
+        }
+        if !x.content.is_empty() {
+            std.json.put(mut out, mut at, ",\"content\":")
+            std.Json.to_json(x.content, mut out, mut at)
+        }
+        if !x.locations.is_empty() {
+            std.json.put(mut out, mut at, ",\"locations\":")
+            std.Json.to_json(x.locations, mut out, mut at)
+        }
+        if x.raw_input is .Some(ri) {
+            std.json.put(mut out, mut at, ",\"rawInput\":")
+            std.Json.to_json(ri, mut out, mut at)
+        }
+        if x.raw_output is .Some(ro) {
+            std.json.put(mut out, mut at, ",\"rawOutput\":")
+            std.Json.to_json(ro, mut out, mut at)
+        }
+        if x.meta is .Some(m) {
+            std.json.put(mut out, mut at, ",\"_meta\":")
+            std.Json.to_json(m, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
     }
     fn from_json(bytes: [u8], mut at: u64) -> ToolCall fails { std.json.Bad } {
         std.Json.from_json_at<ToolCall>(bytes, mut at, 0u64)?

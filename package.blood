@@ -2,7 +2,7 @@
 /// layered on `pkg/jsonrpc` (`namespace acp`).
 Package {
     name: "acp"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     deps: [

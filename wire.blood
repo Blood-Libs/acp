@@ -42,37 +42,63 @@ pub fn ClientRequest.method(req: ClientRequest) -> str {
     }
 }
 
-/// Encodes `req` as a JSON-RPC 2.0 request frame into `out`.
+/// Encodes `req` as a JSON-RPC 2.0 request frame directly into `out`.
 pub fn encode_client_request_into(
     id: jsonrpc.Id,
     req: ClientRequest,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let method = req.method()
-    let params_raw: str = match req {
-        .Initialize(r) => std.json.encode<InitializeRequest>(r),
-        .Authenticate(r) => std.json.encode<AuthenticateRequest>(r),
-        .Logout(r) => std.json.encode<LogoutRequest>(r),
-        .AuthStatus(r) => std.json.encode<AuthStatusRequest>(r),
-        .NewSession(r) => std.json.encode<NewSessionRequest>(r),
-        .LoadSession(r) => std.json.encode<LoadSessionRequest>(r),
-        .ResumeSession(r) => std.json.encode<ResumeSessionRequest>(r),
-        .CloseSession(r) => std.json.encode<CloseSessionRequest>(r),
-        .ListSessions(r) => std.json.encode<ListSessionsRequest>(r),
-        .DeleteSession(r) => std.json.encode<DeleteSessionRequest>(r),
-        .SetSessionMode(r) => std.json.encode<SetSessionModeRequest>(r),
-        .SetSessionConfigOption(r) => std.json.encode<SetSessionConfigOptionRequest>(r),
-        .SetSessionTitle(r) => std.json.encode<SetSessionTitleRequest>(r),
-        .Prompt(r) => std.json.encode<PromptRequest>(r),
+    match req {
+        .Prompt(r) => jsonrpc.encode_request_typed_into<PromptRequest>(id, METHOD_SESSION_PROMPT, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .NewSession(r) => jsonrpc.encode_request_typed_into<NewSessionRequest>(id, METHOD_SESSION_NEW, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .Initialize(r) => jsonrpc.encode_request_typed_into<InitializeRequest>(id, METHOD_INITIALIZE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .Authenticate(r) => jsonrpc.encode_request_typed_into<AuthenticateRequest>(id, METHOD_AUTHENTICATE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .Logout(r) => jsonrpc.encode_request_typed_into<LogoutRequest>(id, METHOD_LOGOUT, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .AuthStatus(r) => jsonrpc.encode_request_typed_into<AuthStatusRequest>(id, METHOD_AUTH_STATUS, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .LoadSession(r) => jsonrpc.encode_request_typed_into<LoadSessionRequest>(id, METHOD_SESSION_LOAD, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .ResumeSession(r) => jsonrpc.encode_request_typed_into<ResumeSessionRequest>(id, METHOD_SESSION_RESUME, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .CloseSession(r) => jsonrpc.encode_request_typed_into<CloseSessionRequest>(id, METHOD_SESSION_CLOSE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .ListSessions(r) => jsonrpc.encode_request_typed_into<ListSessionsRequest>(id, METHOD_SESSION_LIST, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .DeleteSession(r) => jsonrpc.encode_request_typed_into<DeleteSessionRequest>(id, METHOD_SESSION_DELETE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .SetSessionMode(r) => jsonrpc.encode_request_typed_into<SetSessionModeRequest>(id, METHOD_SESSION_SET_MODE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .SetSessionConfigOption(r) => jsonrpc.encode_request_typed_into<SetSessionConfigOptionRequest>(id, METHOD_SESSION_SET_CONFIG_OPTION, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .SetSessionTitle(r) => jsonrpc.encode_request_typed_into<SetSessionTitleRequest>(id, METHOD_SESSION_SET_TITLE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
         .Ext(ext) => {
             if !is_extension_method(ext.method) {
                 fail Error { kind: .InvalidMethod, message: "extension method must start with `_`" }
             }
-            ext.params.as_str().to_owned()
+            jsonrpc.encode_request_raw_into(id, ext.method, .Some(ext.params.as_str().to_owned()), mut out) catch {
+                err => fail Error { kind: .InvalidJson, message: err.message },
+            }
         }
-    }
-    jsonrpc.encode_request_raw_into(id, method, .Some(params_raw), mut out) catch {
-        err => fail Error { kind: .InvalidJson, message: err.message },
     }
 }
 
@@ -80,20 +106,20 @@ pub fn encode_client_request_into(
 /// (`-32601` Method not found or `-32602` Invalid params).
 pub fn decode_client_request(req: jsonrpc.Request) -> ClientRequest fails { jsonrpc.RpcError } {
     let m = req.method
-    if m == METHOD_INITIALIZE {
-        return .Initialize(decode_req_params<InitializeRequest>(req)?)
-    }
-    if m == METHOD_AUTHENTICATE {
-        return .Authenticate(decode_req_params<AuthenticateRequest>(req)?)
-    }
-    if m == METHOD_LOGOUT {
-        return .Logout(decode_req_params_or_default<LogoutRequest>(req, LogoutRequest {})?)
-    }
-    if m == METHOD_AUTH_STATUS {
-        return .AuthStatus(decode_req_params_or_default<AuthStatusRequest>(req, AuthStatusRequest {})?)
+    if m == METHOD_SESSION_PROMPT {
+        return .Prompt(decode_req_params<PromptRequest>(req)?)
     }
     if m == METHOD_SESSION_NEW {
         return .NewSession(decode_req_params<NewSessionRequest>(req)?)
+    }
+    if m == METHOD_INITIALIZE {
+        return .Initialize(decode_req_params<InitializeRequest>(req)?)
+    }
+    if m == METHOD_SESSION_SET_MODE {
+        return .SetSessionMode(decode_req_params<SetSessionModeRequest>(req)?)
+    }
+    if m == METHOD_SESSION_SET_CONFIG_OPTION {
+        return .SetSessionConfigOption(decode_req_params<SetSessionConfigOptionRequest>(req)?)
     }
     if m == METHOD_SESSION_LOAD {
         return .LoadSession(decode_req_params<LoadSessionRequest>(req)?)
@@ -110,17 +136,17 @@ pub fn decode_client_request(req: jsonrpc.Request) -> ClientRequest fails { json
     if m == METHOD_SESSION_DELETE {
         return .DeleteSession(decode_req_params<DeleteSessionRequest>(req)?)
     }
-    if m == METHOD_SESSION_SET_MODE {
-        return .SetSessionMode(decode_req_params<SetSessionModeRequest>(req)?)
-    }
-    if m == METHOD_SESSION_SET_CONFIG_OPTION {
-        return .SetSessionConfigOption(decode_req_params<SetSessionConfigOptionRequest>(req)?)
-    }
     if m == METHOD_SESSION_SET_TITLE {
         return .SetSessionTitle(decode_req_params<SetSessionTitleRequest>(req)?)
     }
-    if m == METHOD_SESSION_PROMPT {
-        return .Prompt(decode_req_params<PromptRequest>(req)?)
+    if m == METHOD_AUTHENTICATE {
+        return .Authenticate(decode_req_params<AuthenticateRequest>(req)?)
+    }
+    if m == METHOD_LOGOUT {
+        return .Logout(decode_req_params_or_default<LogoutRequest>(req, LogoutRequest {})?)
+    }
+    if m == METHOD_AUTH_STATUS {
+        return .AuthStatus(decode_req_params_or_default<AuthStatusRequest>(req, AuthStatusRequest {})?)
     }
     if is_extension_method(m) {
         let params = match req.params {
@@ -154,50 +180,51 @@ pub enum AgentResponse {
     Ext { response: ExtResponse }
 }
 
-/// Encodes `resp` as a JSON-RPC 2.0 success response frame into `out`.
+/// Encodes `resp` as a JSON-RPC 2.0 success response frame directly into `out`.
 pub fn encode_agent_response_into(
     id: jsonrpc.Id,
     resp: AgentResponse,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let raw: str = match resp {
-        .Initialize(r) => std.json.encode<InitializeResponse>(r),
-        .Authenticate(r) => std.json.encode<AuthenticateResponse>(r),
-        .Logout(r) => std.json.encode<LogoutResponse>(r),
-        .AuthStatus(r) => std.json.encode<AuthStatusResponse>(r),
-        .NewSession(r) => std.json.encode<NewSessionResponse>(r),
-        .LoadSession(r) => std.json.encode<LoadSessionResponse>(r),
-        .ResumeSession(r) => std.json.encode<ResumeSessionResponse>(r),
-        .CloseSession(r) => std.json.encode<CloseSessionResponse>(r),
-        .ListSessions(r) => std.json.encode<ListSessionsResponse>(r),
-        .DeleteSession(r) => std.json.encode<DeleteSessionResponse>(r),
-        .SetSessionMode(r) => std.json.encode<SetSessionModeResponse>(r),
-        .SetSessionConfigOption(r) => std.json.encode<SetSessionConfigOptionResponse>(r),
-        .SetSessionTitle(r) => std.json.encode<SetSessionTitleResponse>(r),
-        .Prompt(r) => std.json.encode<PromptResponse>(r),
-        .Ext(r) => r.result.as_str().to_owned(),
-    }
-    jsonrpc.encode_result_raw_into(id, raw, mut out) catch {
-        err => fail Error { kind: .InvalidJson, message: err.message },
+    match resp {
+        .Prompt(r) => jsonrpc.encode_result_into<PromptResponse>(id, r, mut out),
+        .NewSession(r) => jsonrpc.encode_result_into<NewSessionResponse>(id, r, mut out),
+        .Initialize(r) => jsonrpc.encode_result_into<InitializeResponse>(id, r, mut out),
+        .Authenticate(r) => jsonrpc.encode_result_into<AuthenticateResponse>(id, r, mut out),
+        .Logout(r) => jsonrpc.encode_result_into<LogoutResponse>(id, r, mut out),
+        .AuthStatus(r) => jsonrpc.encode_result_into<AuthStatusResponse>(id, r, mut out),
+        .LoadSession(r) => jsonrpc.encode_result_into<LoadSessionResponse>(id, r, mut out),
+        .ResumeSession(r) => jsonrpc.encode_result_into<ResumeSessionResponse>(id, r, mut out),
+        .CloseSession(r) => jsonrpc.encode_result_into<CloseSessionResponse>(id, r, mut out),
+        .ListSessions(r) => jsonrpc.encode_result_into<ListSessionsResponse>(id, r, mut out),
+        .DeleteSession(r) => jsonrpc.encode_result_into<DeleteSessionResponse>(id, r, mut out),
+        .SetSessionMode(r) => jsonrpc.encode_result_into<SetSessionModeResponse>(id, r, mut out),
+        .SetSessionConfigOption(r) => jsonrpc.encode_result_into<SetSessionConfigOptionResponse>(id, r, mut out),
+        .SetSessionTitle(r) => jsonrpc.encode_result_into<SetSessionTitleResponse>(id, r, mut out),
+        .Ext(r) => {
+            jsonrpc.encode_result_raw_into(id, r.result.as_str().to_owned(), mut out) catch {
+                err => fail Error { kind: .InvalidJson, message: err.message },
+            }
+        }
     }
 }
 
 /// Decodes a JSON-RPC success result payload for `method` into a typed `AgentResponse`.
 pub fn decode_agent_response(method: str, result_raw: [u8]) -> AgentResponse fails { Error } {
-    if method == METHOD_INITIALIZE {
-        return .Initialize(decode_result_strict<InitializeResponse>(result_raw)?)
-    }
-    if method == METHOD_AUTHENTICATE {
-        return .Authenticate(decode_result_null_default<AuthenticateResponse>(result_raw, AuthenticateResponse {})?)
-    }
-    if method == METHOD_LOGOUT {
-        return .Logout(decode_result_null_default<LogoutResponse>(result_raw, LogoutResponse {})?)
-    }
-    if method == METHOD_AUTH_STATUS {
-        return .AuthStatus(decode_result_strict<AuthStatusResponse>(result_raw)?)
+    if method == METHOD_SESSION_PROMPT {
+        return .Prompt(decode_result_strict<PromptResponse>(result_raw)?)
     }
     if method == METHOD_SESSION_NEW {
         return .NewSession(decode_result_strict<NewSessionResponse>(result_raw)?)
+    }
+    if method == METHOD_INITIALIZE {
+        return .Initialize(decode_result_strict<InitializeResponse>(result_raw)?)
+    }
+    if method == METHOD_SESSION_SET_MODE {
+        return .SetSessionMode(decode_result_null_default<SetSessionModeResponse>(result_raw, SetSessionModeResponse {})?)
+    }
+    if method == METHOD_SESSION_SET_CONFIG_OPTION {
+        return .SetSessionConfigOption(decode_result_strict<SetSessionConfigOptionResponse>(result_raw)?)
     }
     if method == METHOD_SESSION_LOAD {
         return .LoadSession(decode_result_null_default<LoadSessionResponse>(result_raw, LoadSessionResponse {})?)
@@ -214,17 +241,17 @@ pub fn decode_agent_response(method: str, result_raw: [u8]) -> AgentResponse fai
     if method == METHOD_SESSION_DELETE {
         return .DeleteSession(decode_result_null_default<DeleteSessionResponse>(result_raw, DeleteSessionResponse {})?)
     }
-    if method == METHOD_SESSION_SET_MODE {
-        return .SetSessionMode(decode_result_null_default<SetSessionModeResponse>(result_raw, SetSessionModeResponse {})?)
-    }
-    if method == METHOD_SESSION_SET_CONFIG_OPTION {
-        return .SetSessionConfigOption(decode_result_strict<SetSessionConfigOptionResponse>(result_raw)?)
-    }
     if method == METHOD_SESSION_SET_TITLE {
         return .SetSessionTitle(decode_result_null_default<SetSessionTitleResponse>(result_raw, SetSessionTitleResponse {})?)
     }
-    if method == METHOD_SESSION_PROMPT {
-        return .Prompt(decode_result_strict<PromptResponse>(result_raw)?)
+    if method == METHOD_AUTHENTICATE {
+        return .Authenticate(decode_result_null_default<AuthenticateResponse>(result_raw, AuthenticateResponse {})?)
+    }
+    if method == METHOD_LOGOUT {
+        return .Logout(decode_result_null_default<LogoutResponse>(result_raw, LogoutResponse {})?)
+    }
+    if method == METHOD_AUTH_STATUS {
+        return .AuthStatus(decode_result_strict<AuthStatusResponse>(result_raw)?)
     }
     if is_extension_method(method) {
         let txt = std.bytes.to_str(result_raw) catch {
@@ -243,21 +270,19 @@ pub enum ClientNotification {
     Ext { notification: ExtNotification }
 }
 
-/// Encodes `note` as a JSON-RPC 2.0 notification frame into `out`.
+/// Encodes `note` as a JSON-RPC 2.0 notification frame directly into `out`.
 pub fn encode_client_notification_into(
     note: ClientNotification,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
     match note {
         .Cancel(c) => {
-            let raw = std.json.encode<CancelNotification>(c)
-            jsonrpc.encode_notification_raw_into(METHOD_SESSION_CANCEL, .Some(raw), mut out) catch {
+            jsonrpc.encode_notification_typed_into<CancelNotification>(METHOD_SESSION_CANCEL, c, mut out) catch {
                 err => fail Error { kind: .InvalidJson, message: err.message },
             }
         }
         .CancelRequest(c) => {
-            let raw = std.json.encode<CancelRequestNotification>(c)
-            jsonrpc.encode_notification_raw_into(METHOD_CANCEL_REQUEST, .Some(raw), mut out) catch {
+            jsonrpc.encode_notification_typed_into<CancelRequestNotification>(METHOD_CANCEL_REQUEST, c, mut out) catch {
                 err => fail Error { kind: .InvalidJson, message: err.message },
             }
         }
@@ -322,31 +347,45 @@ pub fn AgentRequest.method(req: AgentRequest) -> str {
     }
 }
 
-/// Encodes `req` as a JSON-RPC 2.0 request frame into `out`.
+/// Encodes `req` as a JSON-RPC 2.0 request frame directly into `out`.
 pub fn encode_agent_request_into(
     id: jsonrpc.Id,
     req: AgentRequest,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let method = req.method()
-    let params_raw: str = match req {
-        .RequestPermission(r) => std.json.encode<RequestPermissionRequest>(r),
-        .ReadTextFile(r) => std.json.encode<ReadTextFileRequest>(r),
-        .WriteTextFile(r) => std.json.encode<WriteTextFileRequest>(r),
-        .CreateTerminal(r) => std.json.encode<CreateTerminalRequest>(r),
-        .TerminalOutput(r) => std.json.encode<TerminalOutputRequest>(r),
-        .WaitForTerminalExit(r) => std.json.encode<WaitForTerminalExitRequest>(r),
-        .KillTerminal(r) => std.json.encode<KillTerminalRequest>(r),
-        .ReleaseTerminal(r) => std.json.encode<ReleaseTerminalRequest>(r),
+    match req {
+        .RequestPermission(r) => jsonrpc.encode_request_typed_into<RequestPermissionRequest>(id, METHOD_SESSION_REQUEST_PERMISSION, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .ReadTextFile(r) => jsonrpc.encode_request_typed_into<ReadTextFileRequest>(id, METHOD_FS_READ_TEXT_FILE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .WriteTextFile(r) => jsonrpc.encode_request_typed_into<WriteTextFileRequest>(id, METHOD_FS_WRITE_TEXT_FILE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .CreateTerminal(r) => jsonrpc.encode_request_typed_into<CreateTerminalRequest>(id, METHOD_TERMINAL_CREATE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .TerminalOutput(r) => jsonrpc.encode_request_typed_into<TerminalOutputRequest>(id, METHOD_TERMINAL_OUTPUT, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .WaitForTerminalExit(r) => jsonrpc.encode_request_typed_into<WaitForTerminalExitRequest>(id, METHOD_TERMINAL_WAIT_FOR_EXIT, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .KillTerminal(r) => jsonrpc.encode_request_typed_into<KillTerminalRequest>(id, METHOD_TERMINAL_KILL, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
+        .ReleaseTerminal(r) => jsonrpc.encode_request_typed_into<ReleaseTerminalRequest>(id, METHOD_TERMINAL_RELEASE, r, mut out) catch {
+            err => fail Error { kind: .InvalidJson, message: err.message },
+        },
         .Ext(ext) => {
             if !is_extension_method(ext.method) {
                 fail Error { kind: .InvalidMethod, message: "extension method must start with `_`" }
             }
-            ext.params.as_str().to_owned()
+            jsonrpc.encode_request_raw_into(id, ext.method, .Some(ext.params.as_str().to_owned()), mut out) catch {
+                err => fail Error { kind: .InvalidJson, message: err.message },
+            }
         }
-    }
-    jsonrpc.encode_request_raw_into(id, method, .Some(params_raw), mut out) catch {
-        err => fail Error { kind: .InvalidJson, message: err.message },
     }
 }
 
@@ -403,25 +442,26 @@ pub enum ClientResponse {
     Ext { response: ExtResponse }
 }
 
-/// Encodes `resp` as a JSON-RPC 2.0 success response frame into `out`.
+/// Encodes `resp` as a JSON-RPC 2.0 success response frame directly into `out`.
 pub fn encode_client_response_into(
     id: jsonrpc.Id,
     resp: ClientResponse,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let raw: str = match resp {
-        .RequestPermission(r) => std.json.encode<RequestPermissionResponse>(r),
-        .ReadTextFile(r) => std.json.encode<ReadTextFileResponse>(r),
-        .WriteTextFile(r) => std.json.encode<WriteTextFileResponse>(r),
-        .CreateTerminal(r) => std.json.encode<CreateTerminalResponse>(r),
-        .TerminalOutput(r) => std.json.encode<TerminalOutputResponse>(r),
-        .WaitForTerminalExit(r) => std.json.encode<WaitForTerminalExitResponse>(r),
-        .KillTerminal(r) => std.json.encode<KillTerminalResponse>(r),
-        .ReleaseTerminal(r) => std.json.encode<ReleaseTerminalResponse>(r),
-        .Ext(r) => r.result.as_str().to_owned(),
-    }
-    jsonrpc.encode_result_raw_into(id, raw, mut out) catch {
-        err => fail Error { kind: .InvalidJson, message: err.message },
+    match resp {
+        .RequestPermission(r) => jsonrpc.encode_result_into<RequestPermissionResponse>(id, r, mut out),
+        .ReadTextFile(r) => jsonrpc.encode_result_into<ReadTextFileResponse>(id, r, mut out),
+        .WriteTextFile(r) => jsonrpc.encode_result_into<WriteTextFileResponse>(id, r, mut out),
+        .CreateTerminal(r) => jsonrpc.encode_result_into<CreateTerminalResponse>(id, r, mut out),
+        .TerminalOutput(r) => jsonrpc.encode_result_into<TerminalOutputResponse>(id, r, mut out),
+        .WaitForTerminalExit(r) => jsonrpc.encode_result_into<WaitForTerminalExitResponse>(id, r, mut out),
+        .KillTerminal(r) => jsonrpc.encode_result_into<KillTerminalResponse>(id, r, mut out),
+        .ReleaseTerminal(r) => jsonrpc.encode_result_into<ReleaseTerminalResponse>(id, r, mut out),
+        .Ext(r) => {
+            jsonrpc.encode_result_raw_into(id, r.result.as_str().to_owned(), mut out) catch {
+                err => fail Error { kind: .InvalidJson, message: err.message },
+            }
+        }
     }
 }
 
@@ -471,27 +511,24 @@ pub enum AgentNotification {
     Ext { notification: ExtNotification }
 }
 
-/// Encodes `note` as a JSON-RPC 2.0 notification frame into `out`.
+/// Encodes `note` as a JSON-RPC 2.0 notification frame directly into `out`.
 pub fn encode_agent_notification_into(
     note: AgentNotification,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
     match note {
         .SessionUpdate(n) => {
-            let raw = std.json.encode<SessionNotification>(n)
-            jsonrpc.encode_notification_raw_into(METHOD_SESSION_UPDATE, .Some(raw), mut out) catch {
+            jsonrpc.encode_notification_typed_into<SessionNotification>(METHOD_SESSION_UPDATE, n, mut out) catch {
                 err => fail Error { kind: .InvalidJson, message: err.message },
             }
         }
         .AuthStatusUpdate(n) => {
-            let raw = std.json.encode<AuthStatusUpdateNotification>(n)
-            jsonrpc.encode_notification_raw_into(METHOD_AUTH_STATUS_UPDATE, .Some(raw), mut out) catch {
+            jsonrpc.encode_notification_typed_into<AuthStatusUpdateNotification>(METHOD_AUTH_STATUS_UPDATE, n, mut out) catch {
                 err => fail Error { kind: .InvalidJson, message: err.message },
             }
         }
         .CancelRequest(c) => {
-            let raw = std.json.encode<CancelRequestNotification>(c)
-            jsonrpc.encode_notification_raw_into(METHOD_CANCEL_REQUEST, .Some(raw), mut out) catch {
+            jsonrpc.encode_notification_typed_into<CancelRequestNotification>(METHOD_CANCEL_REQUEST, c, mut out) catch {
                 err => fail Error { kind: .InvalidJson, message: err.message },
             }
         }

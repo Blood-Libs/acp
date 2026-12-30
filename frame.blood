@@ -84,10 +84,23 @@ pub fn LineFramer.feed(
                 let nl = std.bytes.find_byte(chunk, pos, chunk.len(), '\n')
                 if nl < chunk.len() {
                     let seg_len = nl - pos
+                    if f.buf.is_empty() {
+                        let eff_seg = if seg_len > 0u64 && chunk[nl - 1u64] == '\r' { seg_len - 1u64 } else { seg_len }
+                        if eff_seg > limit {
+                            return .TooLong(nl + 1u64)
+                        }
+                        let seg = chunk[pos..pos + eff_seg]
+                        if eff_seg == 0u64 || ((seg[0u64] == ' ' || seg[0u64] == '\t') && is_blank_bytes(seg)) {
+                            continue(nl + 1u64)
+                        }
+                        out.clear()
+                        out.push_bytes(seg)
+                        return .Line(nl + 1u64)
+                    }
                     let has_cr = if seg_len > 0u64 {
                         chunk[nl - 1u64] == '\r'
                     } else {
-                        !f.buf.is_empty() && f.buf.byte(f.buf.len() - 1u64) == '\r'
+                        f.buf.byte(f.buf.len() - 1u64) == '\r'
                     }
                     let eff_seg = if seg_len > 0u64 && has_cr { seg_len - 1u64 } else { seg_len }
                     let eff_buf = if seg_len == 0u64 && has_cr {

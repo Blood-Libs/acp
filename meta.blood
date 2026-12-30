@@ -6,13 +6,13 @@ namespace acp
 /// no trailing data) and strips ASCII JSON whitespace outside strings, preserving exact lexemes.
 priv fn compact_json_bytes(bytes: [u8]) -> str fails { jsonrpc.Error } {
     jsonrpc.validate_json_value_bytes(bytes)?
-    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n: u64 = bytes.len()
     let in_string = false
     let escaped = false
-    for i in 0..bytes.len() {
+    let first_ws: u64 = n
+    for i in 0u64..n {
         let b = bytes[i]
         if in_string {
-            out.push_byte(b)
             if escaped {
                 escaped = false
             } else if b == '\\' {
@@ -22,10 +22,44 @@ priv fn compact_json_bytes(bytes: [u8]) -> str fails { jsonrpc.Error } {
             }
         } else if b == '"' {
             in_string = true
-            out.push_byte(b)
-        } else if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-            out.push_byte(b)
+        } else if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            first_ws = i
+            break
         }
+    }
+    if first_ws == n {
+        return std.text.from_utf8_lossy(bytes)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if first_ws > 0u64 {
+        out.push_bytes(bytes[0u64..first_ws])
+    }
+    let run_start: u64 = first_ws + 1u64
+    let i: u64 = first_ws + 1u64
+    in_string = false
+    escaped = false
+    while i < n {
+        let b = bytes[i]
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+        } else if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if i > run_start {
+                out.push_bytes(bytes[run_start..i])
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run_start {
+        out.push_bytes(bytes[run_start..n])
     }
     out.into_str_lossy()
 }
@@ -197,8 +231,8 @@ impl std.Json for RawJson {
     }
 }
 
-/// Writes an internally tagged JSON object (`{"<tag_key>":"<tag_value>",...}`) by flattening
-/// the JSON object encoded from `payload`.
+/// Writes an internally tagged JSON object (`{"<tag_key>":"<tag_value>",...}`) directly into `out`
+/// with zero intermediate heap allocations by stitching the payload object's opening `{` into `,`.
 priv fn put_tagged_object<T: std.Json>(
     tag_key: str,
     tag_value: str,
@@ -206,15 +240,18 @@ priv fn put_tagged_object<T: std.Json>(
     mut out: [u8],
     mut at: u64,
 ) {
-    let body = std.json.encode<T>(payload)
     std.json.put(mut out, mut at, "{")
     std.json.put_str(mut out, mut at, tag_key)
     std.json.put(mut out, mut at, ":")
     std.json.put_str(mut out, mut at, tag_value)
-    if body.len() > 2u64 && body.byte(0) == '{' && body.byte(body.len() - 1u64) == '}' {
-        std.json.put(mut out, mut at, ",")
-        std.json.put(mut out, mut at, body[1u64..body.len()])
+    let body_start: u64 = at
+    std.Json.to_json(payload, mut out, mut at)
+    if at > body_start + 2u64 {
+        if body_start < out.len() && out[body_start] == '{' {
+            out[body_start] = ','
+        }
     } else {
+        at = body_start
         std.json.put(mut out, mut at, "}")
     }
 }
@@ -249,16 +286,14 @@ priv fn scan_object_bounds(bytes: [u8], mut at: u64, depth: u64, expected: str) 
 /// Returns `.None` if the key is absent; fails `std.json.Bad` if present with a non-string value.
 priv fn read_object_tag_opt(obj: [u8], key: str) -> Option<str> fails { std.json.Bad } {
     let cur = std.json.Cursor.new(obj)
-    let found: Option<str> = .None
     loop {
         let step = cur.next_field()?
         let .Some(field) = step else { break }
         if field.key_eq(key) {
-            let tag = field.value.as_str()?
-            found = .Some(tag)
+            return .Some(field.value.as_str()?)
         }
     }
-    found
+    .None
 }
 
 /// Looks up a required string field `key` inside a top-level JSON object slice `obj`.

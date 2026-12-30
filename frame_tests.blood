@@ -105,3 +105,56 @@ test "encode_ndjson_line appends newline and rejects embedded CR/LF" {
     let bad_cr = try encode_ndjson_line("a\rb")
     assert bad_cr is .Err(Error { kind: .EmbeddedNewline, .. })
 }
+
+test "v0.2.0: direct tagged-object encoding, ToolCall direct JSON, and Meta compaction fast paths" {
+    // 1. put_tagged_object on non-empty nested payloads (SessionUpdate -> ContentChunk -> ContentBlock)
+    let note: AgentNotification = .SessionUpdate(SessionNotification.new(
+        "s-42",
+        .AgentMessageChunk(ContentChunk.text("hello direct codec")),
+    ))
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    encode_agent_notification_into(note, mut buf)?
+    let msg: jsonrpc.Message = jsonrpc.parse_message_bytes(buf.view_of())?
+    let .Notification(raw_note) = move msg else { assert false }
+    let decoded_note: AgentNotification = decode_agent_notification(raw_note)?
+    assert decoded_note == note
+
+    // 2. put_tagged_object on empty-body tagged object (PlanRemoved / SelectedPermissionOutcome / RequestPermissionOutcome)
+    let perm_resp: ClientResponse = .RequestPermission(RequestPermissionResponse {
+        outcome: .Cancelled,
+    })
+    buf.clear()
+    encode_client_response_into(jsonrpc.Id.int(7i64), perm_resp, mut buf)?
+    let pmsg: jsonrpc.Message = jsonrpc.parse_message_bytes(buf.view_of())?
+    let .Response(presp) = move pmsg else { assert false }
+    let .Result { raw } = move presp.outcome else { assert false }
+    let decoded_perm: ClientResponse = decode_client_response(METHOD_SESSION_REQUEST_PERMISSION, raw)?
+    assert decoded_perm == perm_resp
+
+    // 3. ToolCall direct encoding omits default kind (.Other) and status (.Pending) and preserves non-defaults
+    let tc_default = ToolCall.new("tc-1", "Inspect")
+    let j_default = std.json.encode<ToolCall>(tc_default)
+    assert j_default == "{\"toolCallId\":\"tc-1\",\"title\":\"Inspect\"}"
+    assert std.json.decode<ToolCall>(j_default)? == tc_default
+
+    let tc_full = ToolCall {
+        tool_call_id: "tc-2",
+        title: "Edit file",
+        name: .Some("write_file"),
+        kind: .Edit,
+        status: .Completed,
+        content: [ToolCallContent.content(ContentBlock.text("patched"))],
+        locations: [ToolCallLocation.new("src/main.blood", .Some(42u32))],
+        raw_input: .Some(RawJson.parse("{\"a\": 1, \"b\": \"x y\"}")?),
+        raw_output: .Some(RawJson.parse("{\"ok\":true}")?),
+        meta: .Some(Meta.parse("{ \"trace\": \"id 1\" }")?),
+    }
+    let j_full = std.json.encode<ToolCall>(tc_full)
+    assert std.json.decode<ToolCall>(j_full)? == tc_full
+
+    // 4. Meta & RawJson compaction fast-path (already compact) vs pretty-printed with string spaces
+    let m_compact = Meta.parse("{\"k\":\"v 1\",\"n\":2}")?
+    assert m_compact.as_str() == "{\"k\":\"v 1\",\"n\":2}"
+    let m_pretty = Meta.parse("{\n  \"k\" : \"v 1\" ,\t\"n\" : 2\n}")?
+    assert m_pretty == m_compact
+}
