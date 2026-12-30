@@ -1,0 +1,81 @@
+/// ACP protocol version identifier and canonical JSON-RPC method names.
+namespace acp
+
+/// ACP protocol version identifier (`u16` on the wire).
+///
+/// Only bumped for breaking wire changes; non-breaking features are negotiated via capabilities.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ProtocolVersion {
+    pub value: u16
+}
+
+/// Pre-release protocol version `0`.
+pub const PROTOCOL_V0: ProtocolVersion = ProtocolVersion { value: 0u16 }
+
+/// Stable ACP protocol version `1`.
+pub const PROTOCOL_V1: ProtocolVersion = ProtocolVersion { value: 1u16 }
+
+/// Latest stable ACP protocol version (`1`).
+pub const PROTOCOL_LATEST: ProtocolVersion = PROTOCOL_V1
+
+/// Constructs a `ProtocolVersion` from `value`.
+pub fn ProtocolVersion.new(value: u16) -> ProtocolVersion {
+    ProtocolVersion { value }
+}
+
+/// Returns the numeric `u16` version value.
+pub fn ProtocolVersion.as_u16(v: ProtocolVersion) -> u16 {
+    v.value
+}
+
+// -----------------------------------------------------------------------------
+// Client -> Agent method names
+// -----------------------------------------------------------------------------
+
+pub const METHOD_INITIALIZE: str = "initialize"
+pub const METHOD_AUTHENTICATE: str = "authenticate"
+pub const METHOD_LOGOUT: str = "logout"
+pub const METHOD_AUTH_STATUS: str = "auth/status"
+pub const METHOD_SESSION_NEW: str = "session/new"
+pub const METHOD_SESSION_LOAD: str = "session/load"
+pub const METHOD_SESSION_RESUME: str = "session/resume"
+pub const METHOD_SESSION_CLOSE: str = "session/close"
+pub const METHOD_SESSION_LIST: str = "session/list"
+pub const METHOD_SESSION_DELETE: str = "session/delete"
+pub const METHOD_SESSION_SET_MODE: str = "session/set_mode"
+pub const METHOD_SESSION_SET_CONFIG_OPTION: str = "session/set_config_option"
+pub const METHOD_SESSION_SET_TITLE: str = "session/set_title"
+pub const METHOD_SESSION_PROMPT: str = "session/prompt"
+pub const METHOD_SESSION_CANCEL: str = "session/cancel"
+
+// -----------------------------------------------------------------------------
+// Agent -> Client method names
+// -----------------------------------------------------------------------------
+
+pub const METHOD_SESSION_UPDATE: str = "session/update"
+pub const METHOD_SESSION_REQUEST_PERMISSION: str = "session/request_permission"
+pub const METHOD_FS_READ_TEXT_FILE: str = "fs/read_text_file"
+pub const METHOD_FS_WRITE_TEXT_FILE: str = "fs/write_text_file"
+pub const METHOD_TERMINAL_CREATE: str = "terminal/create"
+pub const METHOD_TERMINAL_OUTPUT: str = "terminal/output"
+pub const METHOD_TERMINAL_WAIT_FOR_EXIT: str = "terminal/wait_for_exit"
+pub const METHOD_TERMINAL_KILL: str = "terminal/kill"
+pub const METHOD_TERMINAL_RELEASE: str = "terminal/release"
+pub const METHOD_AUTH_STATUS_UPDATE: str = "auth/status_update"
+
+// -----------------------------------------------------------------------------
+// Protocol-level bidirectional notifications (`$/`-prefixed)
+// -----------------------------------------------------------------------------
+
+pub const METHOD_CANCEL_REQUEST: str = "$/cancel_request"
+
+/// Reports whether `method` is a custom ACP extension method (`_`-prefixed).
+pub fn is_extension_method(method: str) -> bool {
+    method.starts_with("_")
+}
+
+/// Reports whether `method` is a protocol-level (`$/`-prefixed) notification method.
+pub fn is_protocol_level_method(method: str) -> bool {
+    method.starts_with("$/")
+}

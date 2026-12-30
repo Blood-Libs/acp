@@ -1,0 +1,141 @@
+/// ACP execution plan types (`Plan`, `PlanEntry`, `PlanUpdate`, `PlanRemoved`).
+namespace acp
+
+/// Relative priority of a task entry in an execution plan (`"high"`, `"medium"`, `"low"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PlanEntryPriority {
+    High
+    Medium
+    Low
+}
+
+/// Execution status of a task entry in an execution plan (`"pending"`, `"in_progress"`, `"completed"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PlanEntryStatus {
+    Pending
+    InProgress
+    Completed
+}
+
+/// One task entry in an ACP execution plan.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanEntry {
+    pub content: str
+    pub priority: PlanEntryPriority
+    pub status: PlanEntryStatus
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `PlanEntry`.
+pub fn PlanEntry.new(
+    move content: str,
+    priority: PlanEntryPriority,
+    status: PlanEntryStatus,
+) -> PlanEntry {
+    PlanEntry { content, priority, status }
+}
+
+/// Checklist sent with the `plan` session update.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Plan {
+    pub entries: Vec<PlanEntry>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `Plan` from `entries`.
+pub fn Plan.new(move entries: Vec<PlanEntry>) -> Plan {
+    Plan { entries }
+}
+
+/// Structured checklist payload inside `PlanUpdateContent.Items`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanItems {
+    pub plan_id: str
+    pub entries: Vec<PlanEntry>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Markdown payload inside `PlanUpdateContent.Markdown`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanMarkdown {
+    pub plan_id: str
+    pub content: str
+    @std.Json(omit_empty: true)
+    pub path: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Tagged content for an identified plan update (`type: "items"` or `type: "markdown"`).
+@derive(Eq, Show)
+pub enum PlanUpdateContent {
+    Items { items: PlanItems }
+    Markdown { markdown: PlanMarkdown }
+}
+
+impl std.Json for PlanUpdateContent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Items(items) => put_tagged_object<PlanItems>("type", "items", items, mut out, mut at),
+            .Markdown(md) => put_tagged_object<PlanMarkdown>("type", "markdown", md, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PlanUpdateContent fails { std.json.Bad } {
+        std.Json.from_json_at<PlanUpdateContent>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PlanUpdateContent fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.PlanUpdateContent")?
+        let obj = bytes[start..end]
+        let tag = read_object_tag(obj, "type", start)?
+        if tag == "items" {
+            return .Items(std.json.decode_bytes<PlanItems>(obj)?)
+        }
+        if tag == "markdown" {
+            return .Markdown(std.json.decode_bytes<PlanMarkdown>(obj)?)
+        }
+        fail std.json.Bad {
+            at: start,
+            field: .Some("type"),
+            expected: "items|markdown",
+            found: .Str,
+        }
+    }
+    fn absent() -> PlanUpdateContent fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.PlanUpdateContent", found: .Missing }
+    }
+}
+
+/// Identified plan replacement (`sessionUpdate: "plan_update"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanUpdate {
+    pub plan: PlanUpdateContent
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Identified plan removal (`sessionUpdate: "plan_removed"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanRemoved {
+    pub plan_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Client capability advertising support for `plan_update` and `plan_removed`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanCapabilities {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}

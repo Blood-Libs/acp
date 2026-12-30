@@ -1,0 +1,720 @@
+/// ACP Agent -> Client schema types: `session/update` notifications, permission requests,
+/// filesystem callbacks (`fs/*`), terminal callbacks (`terminal/*`), and `_`-prefixed extensions.
+namespace acp
+
+// -----------------------------------------------------------------------------
+// Session Updates (`session/update`)
+// -----------------------------------------------------------------------------
+
+/// Single streamed content chunk (used by user, agent message, and agent thought chunks).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ContentChunk {
+    pub content: ContentBlock
+    @std.Json(omit_empty: true)
+    pub message_id: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ContentChunk`.
+pub fn ContentChunk.new(move content: ContentBlock) -> ContentChunk {
+    ContentChunk { content }
+}
+
+/// Creates a text `ContentChunk`.
+pub fn ContentChunk.text(move text: str) -> ContentChunk {
+    ContentChunk { content: ContentBlock.text(move text) }
+}
+
+/// Current mode update payload (`sessionUpdate: "current_mode_update"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CurrentModeUpdate {
+    pub current_mode_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Configuration options update payload (`sessionUpdate: "config_option_update"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ConfigOptionUpdate {
+    pub config_options: Vec<SessionConfigOption>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Session metadata patch (`sessionUpdate: "session_info_update"`).
+///
+/// Uses `std.FieldPatch<str>` to distinguish omitted (`Unchanged`) from explicit `null` (`Clear`)
+/// and a replacement string (`Set`).
+@derive(Eq, Show)
+pub struct SessionInfoUpdate {
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub updated_at: std.FieldPatch<str> = .Unchanged
+    pub meta: Option<Meta> = .None
+}
+
+impl std.Json for SessionInfoUpdate {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let first = true
+        match x.title {
+            .Unchanged => (),
+            .Clear => {
+                std.json.put(mut out, mut at, "\"title\":null")
+                first = false
+            }
+            .Set(v) => {
+                std.json.put(mut out, mut at, "\"title\":")
+                std.json.put_str(mut out, mut at, v)
+                first = false
+            }
+        }
+        match x.updated_at {
+            .Unchanged => (),
+            .Clear => {
+                if !first { std.json.put(mut out, mut at, ",") }
+                std.json.put(mut out, mut at, "\"updatedAt\":null")
+                first = false
+            }
+            .Set(v) => {
+                if !first { std.json.put(mut out, mut at, ",") }
+                std.json.put(mut out, mut at, "\"updatedAt\":")
+                std.json.put_str(mut out, mut at, v)
+                first = false
+            }
+        }
+        if x.meta is .Some(m) {
+            if !first { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"_meta\":")
+            std.Json.to_json(m, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionInfoUpdate fails { std.json.Bad } {
+        std.Json.from_json_at<SessionInfoUpdate>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SessionInfoUpdate fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.SessionInfoUpdate")?
+        let obj = bytes[start..end]
+        let title: std.FieldPatch<str> = .Unchanged
+        let updated_at: std.FieldPatch<str> = .Unchanged
+        let meta: Option<Meta> = .None
+        let cur = std.json.Cursor.new(obj)
+        loop {
+            let step = cur.next_field()?
+            let .Some(field) = step else { break }
+            if field.key_eq("title") {
+                title = field.value.decode<std.FieldPatch<str>>()?
+            } else if field.key_eq("updatedAt") {
+                updated_at = field.value.decode<std.FieldPatch<str>>()?
+            } else if field.key_eq("_meta") {
+                meta = field.value.decode<Option<Meta>>()?
+            }
+        }
+        SessionInfoUpdate { title, updated_at, meta }
+    }
+    fn absent() -> SessionInfoUpdate fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.SessionInfoUpdate", found: .Missing }
+    }
+}
+
+/// Cumulative session cost reported inside `UsageUpdate`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cost {
+    pub amount: f64
+    pub currency: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Context window and cost usage update (`sessionUpdate: "usage_update"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UsageUpdate {
+    pub used: u64
+    pub size: u64
+    @std.Json(omit_empty: true)
+    pub cost: Option<Cost> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Free-text input hint for an `AvailableCommand`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UnstructuredCommandInput {
+    pub hint: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Untagged command input specification for `AvailableCommand`.
+@derive(Eq, Show)
+pub enum AvailableCommandInput {
+    Unstructured { input: UnstructuredCommandInput }
+}
+
+impl std.Json for AvailableCommandInput {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Unstructured(inp) => std.Json.to_json(inp, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AvailableCommandInput fails { std.json.Bad } {
+        std.Json.from_json_at<AvailableCommandInput>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AvailableCommandInput fails { std.json.Bad } {
+        let inp = std.Json.from_json_at<UnstructuredCommandInput>(bytes, mut at, depth)?
+        .Unstructured(inp)
+    }
+    fn absent() -> AvailableCommandInput fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.AvailableCommandInput", found: .Missing }
+    }
+}
+
+/// Slash command advertised by an agent.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AvailableCommand {
+    pub name: str
+    pub description: str
+    @std.Json(omit_empty: true)
+    pub input: Option<AvailableCommandInput> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `AvailableCommand`.
+pub fn AvailableCommand.new(move name: str, move description: str) -> AvailableCommand {
+    AvailableCommand { name, description }
+}
+
+/// Available slash commands update (`sessionUpdate: "available_commands_update"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AvailableCommandsUpdate {
+    pub available_commands: Vec<AvailableCommand>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Tagged union of ACP `session/update` payloads (`"sessionUpdate"` discriminator, `snake_case`).
+@derive(Eq, Show)
+pub enum SessionUpdate {
+    UserMessageChunk { chunk: ContentChunk }
+    AgentMessageChunk { chunk: ContentChunk }
+    AgentThoughtChunk { chunk: ContentChunk }
+    ToolCall { call: ToolCall }
+    ToolCallUpdate { update: ToolCallUpdate }
+    Plan { plan: Plan }
+    PlanUpdate { update: PlanUpdate }
+    PlanRemoved { removed: PlanRemoved }
+    AvailableCommandsUpdate { update: AvailableCommandsUpdate }
+    CurrentModeUpdate { update: CurrentModeUpdate }
+    ConfigOptionUpdate { update: ConfigOptionUpdate }
+    SessionInfoUpdate { update: SessionInfoUpdate }
+    UsageUpdate { update: UsageUpdate }
+}
+
+impl std.Json for SessionUpdate {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .UserMessageChunk(c) => put_tagged_object<ContentChunk>("sessionUpdate", "user_message_chunk", c, mut out, mut at),
+            .AgentMessageChunk(c) => put_tagged_object<ContentChunk>("sessionUpdate", "agent_message_chunk", c, mut out, mut at),
+            .AgentThoughtChunk(c) => put_tagged_object<ContentChunk>("sessionUpdate", "agent_thought_chunk", c, mut out, mut at),
+            .ToolCall(tc) => put_tagged_object<ToolCall>("sessionUpdate", "tool_call", tc, mut out, mut at),
+            .ToolCallUpdate(u) => put_tagged_object<ToolCallUpdate>("sessionUpdate", "tool_call_update", u, mut out, mut at),
+            .Plan(p) => put_tagged_object<Plan>("sessionUpdate", "plan", p, mut out, mut at),
+            .PlanUpdate(u) => put_tagged_object<PlanUpdate>("sessionUpdate", "plan_update", u, mut out, mut at),
+            .PlanRemoved(r) => put_tagged_object<PlanRemoved>("sessionUpdate", "plan_removed", r, mut out, mut at),
+            .AvailableCommandsUpdate(u) => put_tagged_object<AvailableCommandsUpdate>("sessionUpdate", "available_commands_update", u, mut out, mut at),
+            .CurrentModeUpdate(u) => put_tagged_object<CurrentModeUpdate>("sessionUpdate", "current_mode_update", u, mut out, mut at),
+            .ConfigOptionUpdate(u) => put_tagged_object<ConfigOptionUpdate>("sessionUpdate", "config_option_update", u, mut out, mut at),
+            .SessionInfoUpdate(u) => put_tagged_object<SessionInfoUpdate>("sessionUpdate", "session_info_update", u, mut out, mut at),
+            .UsageUpdate(u) => put_tagged_object<UsageUpdate>("sessionUpdate", "usage_update", u, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionUpdate fails { std.json.Bad } {
+        std.Json.from_json_at<SessionUpdate>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SessionUpdate fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.SessionUpdate")?
+        let obj = bytes[start..end]
+        let tag = read_object_tag(obj, "sessionUpdate", start)?
+        if tag == "user_message_chunk" {
+            return .UserMessageChunk(std.json.decode_bytes<ContentChunk>(obj)?)
+        }
+        if tag == "agent_message_chunk" {
+            return .AgentMessageChunk(std.json.decode_bytes<ContentChunk>(obj)?)
+        }
+        if tag == "agent_thought_chunk" {
+            return .AgentThoughtChunk(std.json.decode_bytes<ContentChunk>(obj)?)
+        }
+        if tag == "tool_call" {
+            return .ToolCall(std.json.decode_bytes<ToolCall>(obj)?)
+        }
+        if tag == "tool_call_update" {
+            return .ToolCallUpdate(std.json.decode_bytes<ToolCallUpdate>(obj)?)
+        }
+        if tag == "plan" {
+            return .Plan(std.json.decode_bytes<Plan>(obj)?)
+        }
+        if tag == "plan_update" {
+            return .PlanUpdate(std.json.decode_bytes<PlanUpdate>(obj)?)
+        }
+        if tag == "plan_removed" {
+            return .PlanRemoved(std.json.decode_bytes<PlanRemoved>(obj)?)
+        }
+        if tag == "available_commands_update" {
+            return .AvailableCommandsUpdate(std.json.decode_bytes<AvailableCommandsUpdate>(obj)?)
+        }
+        if tag == "current_mode_update" {
+            return .CurrentModeUpdate(std.json.decode_bytes<CurrentModeUpdate>(obj)?)
+        }
+        if tag == "config_option_update" {
+            return .ConfigOptionUpdate(std.json.decode_bytes<ConfigOptionUpdate>(obj)?)
+        }
+        if tag == "session_info_update" {
+            return .SessionInfoUpdate(std.json.decode_bytes<SessionInfoUpdate>(obj)?)
+        }
+        if tag == "usage_update" {
+            return .UsageUpdate(std.json.decode_bytes<UsageUpdate>(obj)?)
+        }
+        fail std.json.Bad {
+            at: start,
+            field: .Some("sessionUpdate"),
+            expected: "known sessionUpdate tag",
+            found: .Str,
+        }
+    }
+    fn absent() -> SessionUpdate fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.SessionUpdate", found: .Missing }
+    }
+}
+
+/// Notification envelope for `session/update` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionNotification {
+    pub session_id: str
+    pub update: SessionUpdate
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `SessionNotification`.
+pub fn SessionNotification.new(move session_id: str, move update: SessionUpdate) -> SessionNotification {
+    SessionNotification { session_id, update }
+}
+
+// -----------------------------------------------------------------------------
+// Permission Request (`session/request_permission`)
+// -----------------------------------------------------------------------------
+
+/// Classification hint for a permission option (`snake_case` on the wire).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PermissionOptionKind {
+    AllowOnce
+    AllowAlways
+    RejectOnce
+    RejectAlways
+}
+
+/// A selectable option presented in `session/request_permission`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PermissionOption {
+    pub option_id: str
+    pub name: str
+    pub kind: PermissionOptionKind
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `PermissionOption`.
+pub fn PermissionOption.new(
+    move option_id: str,
+    move name: str,
+    kind: PermissionOptionKind,
+) -> PermissionOption {
+    PermissionOption { option_id, name, kind }
+}
+
+/// Request parameters for `session/request_permission` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RequestPermissionRequest {
+    pub session_id: str
+    pub tool_call: ToolCallUpdate
+    pub options: Vec<PermissionOption>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `RequestPermissionRequest`.
+pub fn RequestPermissionRequest.new(
+    move session_id: str,
+    move tool_call: ToolCallUpdate,
+    move options: Vec<PermissionOption>,
+) -> RequestPermissionRequest {
+    RequestPermissionRequest { session_id, tool_call, options }
+}
+
+/// Payload for `RequestPermissionOutcome.Selected`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SelectedPermissionOutcome {
+    pub option_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Outcome of a permission prompt (`outcome: "cancelled"` or `outcome: "selected"`).
+@derive(Eq, Show)
+pub enum RequestPermissionOutcome {
+    Cancelled
+    Selected { selected: SelectedPermissionOutcome }
+}
+
+/// Builds a `RequestPermissionOutcome.Selected` for `option_id`.
+pub fn RequestPermissionOutcome.selected(move option_id: str) -> RequestPermissionOutcome {
+    .Selected(SelectedPermissionOutcome { option_id })
+}
+
+impl std.Json for RequestPermissionOutcome {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Cancelled => put_tagged_unit("outcome", "cancelled", mut out, mut at),
+            .Selected(sel) => put_tagged_object<SelectedPermissionOutcome>("outcome", "selected", sel, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RequestPermissionOutcome fails { std.json.Bad } {
+        std.Json.from_json_at<RequestPermissionOutcome>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RequestPermissionOutcome fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.RequestPermissionOutcome")?
+        let obj = bytes[start..end]
+        let tag = read_object_tag(obj, "outcome", start)?
+        if tag == "cancelled" {
+            return .Cancelled
+        }
+        if tag == "selected" {
+            return .Selected(std.json.decode_bytes<SelectedPermissionOutcome>(obj)?)
+        }
+        fail std.json.Bad {
+            at: start,
+            field: .Some("outcome"),
+            expected: "cancelled|selected",
+            found: .Str,
+        }
+    }
+    fn absent() -> RequestPermissionOutcome fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.RequestPermissionOutcome", found: .Missing }
+    }
+}
+
+/// Response to `session/request_permission`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RequestPermissionResponse {
+    pub outcome: RequestPermissionOutcome
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Builds a `RequestPermissionResponse` with `.Selected(option_id)`.
+pub fn RequestPermissionResponse.selected(move option_id: str) -> RequestPermissionResponse {
+    RequestPermissionResponse { outcome: RequestPermissionOutcome.selected(move option_id) }
+}
+
+/// Builds a `RequestPermissionResponse` with `.Cancelled`.
+pub fn RequestPermissionResponse.cancelled() -> RequestPermissionResponse {
+    RequestPermissionResponse { outcome: .Cancelled }
+}
+
+// -----------------------------------------------------------------------------
+// Filesystem Callbacks (`fs/read_text_file`, `fs/write_text_file`)
+// -----------------------------------------------------------------------------
+
+/// Request parameters for `fs/read_text_file` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReadTextFileRequest {
+    pub session_id: str
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub line: Option<u32> = .None
+    @std.Json(omit_empty: true)
+    pub limit: Option<u32> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ReadTextFileRequest`.
+pub fn ReadTextFileRequest.new(move session_id: str, move path: str) -> ReadTextFileRequest {
+    ReadTextFileRequest { session_id, path }
+}
+
+/// Response to `fs/read_text_file`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReadTextFileResponse {
+    pub content: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ReadTextFileResponse`.
+pub fn ReadTextFileResponse.new(move content: str) -> ReadTextFileResponse {
+    ReadTextFileResponse { content }
+}
+
+/// Request parameters for `fs/write_text_file` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WriteTextFileRequest {
+    pub session_id: str
+    pub path: str
+    pub content: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `WriteTextFileRequest`.
+pub fn WriteTextFileRequest.new(
+    move session_id: str,
+    move path: str,
+    move content: str,
+) -> WriteTextFileRequest {
+    WriteTextFileRequest { session_id, path, content }
+}
+
+/// Response to `fs/write_text_file`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WriteTextFileResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+// -----------------------------------------------------------------------------
+// Terminal Callbacks (`terminal/*`)
+// -----------------------------------------------------------------------------
+
+/// Process exit status reported by `terminal/output` and `terminal/wait_for_exit`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TerminalExitStatus {
+    @std.Json(omit_empty: true)
+    pub exit_code: Option<u32> = .None
+    @std.Json(omit_empty: true)
+    pub signal: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `TerminalExitStatus` with an exit code.
+pub fn TerminalExitStatus.code(exit_code: u32) -> TerminalExitStatus {
+    TerminalExitStatus { exit_code: .Some(exit_code) }
+}
+
+/// Creates a `TerminalExitStatus` terminated by a signal.
+pub fn TerminalExitStatus.signaled(move signal: str) -> TerminalExitStatus {
+    TerminalExitStatus { signal: .Some(signal) }
+}
+
+/// Request parameters for `terminal/create` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreateTerminalRequest {
+    pub session_id: str
+    pub command: str
+    @std.Json(omit_empty: true)
+    pub args: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub env: Vec<EnvVariable> = []
+    @std.Json(omit_empty: true)
+    pub cwd: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub output_byte_limit: Option<u64> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `CreateTerminalRequest`.
+pub fn CreateTerminalRequest.new(move session_id: str, move command: str) -> CreateTerminalRequest {
+    CreateTerminalRequest { session_id, command }
+}
+
+/// Response to `terminal/create`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreateTerminalResponse {
+    pub terminal_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `CreateTerminalResponse`.
+pub fn CreateTerminalResponse.new(move terminal_id: str) -> CreateTerminalResponse {
+    CreateTerminalResponse { terminal_id }
+}
+
+/// Request parameters for `terminal/output` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TerminalOutputRequest {
+    pub session_id: str
+    pub terminal_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `TerminalOutputRequest`.
+pub fn TerminalOutputRequest.new(move session_id: str, move terminal_id: str) -> TerminalOutputRequest {
+    TerminalOutputRequest { session_id, terminal_id }
+}
+
+/// Response to `terminal/output`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TerminalOutputResponse {
+    pub output: str
+    pub truncated: bool
+    @std.Json(omit_empty: true)
+    pub exit_status: Option<TerminalExitStatus> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `TerminalOutputResponse`.
+pub fn TerminalOutputResponse.new(
+    move output: str,
+    truncated: bool,
+    move exit_status: Option<TerminalExitStatus> = .None,
+) -> TerminalOutputResponse {
+    TerminalOutputResponse { output, truncated, exit_status }
+}
+
+/// Request parameters for `terminal/wait_for_exit` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WaitForTerminalExitRequest {
+    pub session_id: str
+    pub terminal_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `WaitForTerminalExitRequest`.
+pub fn WaitForTerminalExitRequest.new(
+    move session_id: str,
+    move terminal_id: str,
+) -> WaitForTerminalExitRequest {
+    WaitForTerminalExitRequest { session_id, terminal_id }
+}
+
+/// Response to `terminal/wait_for_exit` (wire fields flattened: `exitCode`, `signal`, `_meta`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WaitForTerminalExitResponse {
+    @std.Json(omit_empty: true)
+    pub exit_code: Option<u32> = .None
+    @std.Json(omit_empty: true)
+    pub signal: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Builds a `WaitForTerminalExitResponse` from a `TerminalExitStatus`.
+pub fn WaitForTerminalExitResponse.from_status(move status: TerminalExitStatus) -> WaitForTerminalExitResponse {
+    WaitForTerminalExitResponse {
+        exit_code: status.exit_code,
+        signal: status.signal,
+        meta: status.meta,
+    }
+}
+
+/// Converts a `WaitForTerminalExitResponse` into a `TerminalExitStatus`.
+pub fn WaitForTerminalExitResponse.to_status(r: WaitForTerminalExitResponse) -> TerminalExitStatus {
+    TerminalExitStatus {
+        exit_code: r.exit_code,
+        signal: r.signal.clone(),
+        meta: r.meta.clone(),
+    }
+}
+
+/// Request parameters for `terminal/kill` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct KillTerminalRequest {
+    pub session_id: str
+    pub terminal_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `KillTerminalRequest`.
+pub fn KillTerminalRequest.new(move session_id: str, move terminal_id: str) -> KillTerminalRequest {
+    KillTerminalRequest { session_id, terminal_id }
+}
+
+/// Response to `terminal/kill`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct KillTerminalResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `terminal/release` (agent -> client).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReleaseTerminalRequest {
+    pub session_id: str
+    pub terminal_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ReleaseTerminalRequest`.
+pub fn ReleaseTerminalRequest.new(move session_id: str, move terminal_id: str) -> ReleaseTerminalRequest {
+    ReleaseTerminalRequest { session_id, terminal_id }
+}
+
+/// Response to `terminal/release`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReleaseTerminalResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+// -----------------------------------------------------------------------------
+// ACP Custom Extensions (`_`-prefixed methods)
+// -----------------------------------------------------------------------------
+
+/// Custom `_`-prefixed ACP extension request.
+@derive(Eq, Show)
+pub struct ExtRequest {
+    pub method: str
+    pub params: RawJson
+}
+
+/// Custom ACP extension response payload.
+@derive(Eq, Show)
+pub struct ExtResponse {
+    pub result: RawJson
+}
+
+/// Custom `_`-prefixed ACP extension notification.
+@derive(Eq, Show)
+pub struct ExtNotification {
+    pub method: str
+    pub params: RawJson
+}

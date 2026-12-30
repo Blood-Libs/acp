@@ -1,0 +1,341 @@
+/// Bidirectional JSON-RPC 2.0 request correlator, outbound frame descriptors, and cancellation tracking.
+namespace acp
+
+priv const CANCELLED_HISTORY_CAP: u64 = 256u64
+
+/// Unforgeable local handle identifying one in-flight inbound or outbound ACP request.
+@derive(Copy, Eq, Hash, Show)
+pub struct CallId {
+    priv raw: u64
+}
+
+/// Returns the monotonic numeric identifier backing `id` (for logging/diagnostics).
+pub fn CallId.raw_id(id: CallId) -> u64 {
+    id.raw
+}
+
+/// Routing class of one outbound JSON-RPC 2.0 frame queued by a session.
+@derive(Copy, Eq, Show)
+pub enum Outbound.Kind {
+    Request { call: CallId }
+    Reply { call: CallId }
+    ImmediateError
+    Notification
+}
+
+/// One complete, compact, newline-free outbound JSON-RPC 2.0 frame ready for NDJSON framing.
+pub struct Outbound {
+    pub kind: Outbound.Kind
+    pub bytes: std.bytes.Bytes
+}
+
+/// Outcome of sending a reply for an inbound `CallId`.
+@derive(Copy, Eq, Show)
+pub enum ReplyStatus {
+    Queued
+    Cancelled
+    Unknown
+}
+
+/// State of one outbound request awaiting a response from the remote peer.
+priv struct PendingOutbound {
+    priv call: CallId
+    priv rpc_id: jsonrpc.Id
+    priv method: str
+    priv session_id: Option<str>
+    priv cancel_requested: bool
+}
+
+/// State of one inbound request received from the remote peer awaiting a local reply.
+priv struct PendingInbound {
+    priv call: CallId
+    priv rpc_id: jsonrpc.Id
+    priv method: str
+    priv session_id: Option<str>
+    priv cancelled: bool
+}
+
+priv enum TakeInbound {
+    Found { pending: PendingInbound }
+    Cancelled
+    Unknown
+}
+
+/// Tracks correlated in-flight requests in both directions (outbound & inbound) with bounded capacity.
+priv struct RequestCorrelator {
+    priv max_in_flight: u64
+    priv next_call_raw: u64
+    priv next_rpc_id: i64
+    priv outbound: Vec<PendingOutbound>
+    priv inbound: Vec<PendingInbound>
+    priv cancelled_inbound: Vec<CallId>
+}
+
+priv fn correlator_new(max_in_flight: u64) -> RequestCorrelator {
+    RequestCorrelator {
+        max_in_flight,
+        next_call_raw: 1u64,
+        next_rpc_id: 1i64,
+        outbound: [],
+        inbound: [],
+        cancelled_inbound: [],
+    }
+}
+
+priv fn correlator_alloc_call_id(mut c: RequestCorrelator) -> CallId {
+    let raw = c.next_call_raw
+    c.next_call_raw += 1u64
+    CallId { raw }
+}
+
+priv fn correlator_has_outbound_rpc_id(c: RequestCorrelator, rpc_id: jsonrpc.Id) -> bool {
+    for i in 0..c.outbound.len() {
+        if c.outbound[i].rpc_id == rpc_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn correlator_has_inbound_rpc_id(c: RequestCorrelator, rpc_id: jsonrpc.Id) -> bool {
+    for i in 0..c.inbound.len() {
+        if c.inbound[i].rpc_id == rpc_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn correlator_alloc_rpc_id(mut c: RequestCorrelator) -> jsonrpc.Id {
+    loop {
+        let candidate = jsonrpc.Id.int(c.next_rpc_id)
+        c.next_rpc_id += 1i64
+        if !correlator_has_outbound_rpc_id(c, candidate) {
+            return candidate
+        }
+    }
+}
+
+priv fn correlator_register_outbound(
+    mut c: RequestCorrelator,
+    move rpc_id: jsonrpc.Id,
+    move method: str,
+    move session_id: Option<str>,
+) -> CallId fails { Error } {
+    if c.outbound.len() >= c.max_in_flight {
+        fail Error {
+            kind: .PendingLimitExceeded,
+            message: "outbound in-flight request limit exceeded",
+        }
+    }
+    if correlator_has_outbound_rpc_id(c, rpc_id) {
+        fail Error {
+            kind: .DuplicateRequestId,
+            message: "duplicate outbound JSON-RPC request id",
+        }
+    }
+    let call = correlator_alloc_call_id(mut c)
+    c.outbound.push(PendingOutbound {
+        call,
+        rpc_id,
+        method,
+        session_id,
+        cancel_requested: false,
+    })
+    call
+}
+
+/// Removes and returns the element at `idx` in O(1) by swapping with the last element.
+priv fn vec_swap_remove<T: std.Storable>(mut v: Vec<T>, idx: u64) -> Option<T> {
+    if idx >= v.len() {
+        return .None
+    }
+    let last = v.len() - 1u64
+    if idx == last {
+        let popped = v.pop() catch { std.NotFound { .. } => return .None }
+        .Some(popped)
+    } else {
+        let tail = v.pop() catch { std.NotFound { .. } => return .None }
+        let removed = std.Vec.replace<T>(mut v, idx, move tail) catch {
+            std.NotFound { .. } => return .None
+        }
+        .Some(removed)
+    }
+}
+
+priv fn correlator_take_outbound_by_rpc_id(
+    mut c: RequestCorrelator,
+    rpc_id: jsonrpc.Id,
+) -> Option<PendingOutbound> {
+    for i in 0..c.outbound.len() {
+        if c.outbound[i].rpc_id == rpc_id {
+            return vec_swap_remove<PendingOutbound>(mut c.outbound, i)
+        }
+    }
+    .None
+}
+
+priv fn correlator_mark_outbound_cancel(
+    mut c: RequestCorrelator,
+    call: CallId,
+) -> Option<jsonrpc.Id> {
+    for i in 0..c.outbound.len() {
+        if c.outbound[i].call == call {
+            c.outbound[i].cancel_requested = true
+            return .Some(c.outbound[i].rpc_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn correlator_register_inbound(
+    mut c: RequestCorrelator,
+    move rpc_id: jsonrpc.Id,
+    move method: str,
+    move session_id: Option<str>,
+) -> CallId fails { Error } {
+    if c.inbound.len() >= c.max_in_flight {
+        fail Error {
+            kind: .PendingLimitExceeded,
+            message: "inbound in-flight request limit exceeded",
+        }
+    }
+    if !(rpc_id is .Null) && correlator_has_inbound_rpc_id(c, rpc_id) {
+        fail Error {
+            kind: .DuplicateRequestId,
+            message: "duplicate inbound JSON-RPC request id",
+        }
+    }
+    let call = correlator_alloc_call_id(mut c)
+    c.inbound.push(PendingInbound {
+        call,
+        rpc_id,
+        method,
+        session_id,
+        cancelled: false,
+    })
+    call
+}
+
+priv fn correlator_take_inbound_by_call(
+    mut c: RequestCorrelator,
+    call: CallId,
+) -> TakeInbound {
+    for i in 0..c.inbound.len() {
+        if c.inbound[i].call == call {
+            return match vec_swap_remove<PendingInbound>(mut c.inbound, i) {
+                .Some(entry) => .Found(entry),
+                .None => .Unknown,
+            }
+        }
+    }
+    for i in 0..c.cancelled_inbound.len() {
+        if c.cancelled_inbound[i] == call {
+            return .Cancelled
+        }
+    }
+    .Unknown
+}
+
+priv fn correlator_take_inbound_for_method(
+    mut c: RequestCorrelator,
+    call: CallId,
+    expected_method: str,
+) -> TakeInbound {
+    for i in 0..c.inbound.len() {
+        if c.inbound[i].call == call {
+            if c.inbound[i].method != expected_method {
+                return .Unknown
+            }
+            return match vec_swap_remove<PendingInbound>(mut c.inbound, i) {
+                .Some(entry) => .Found(entry),
+                .None => .Unknown,
+            }
+        }
+    }
+    for i in 0..c.cancelled_inbound.len() {
+        if c.cancelled_inbound[i] == call {
+            return .Cancelled
+        }
+    }
+    .Unknown
+}
+
+priv fn correlator_mark_inbound_cancelled_by_rpc_id(
+    mut c: RequestCorrelator,
+    rpc_id: jsonrpc.Id,
+) -> Option<CallId> {
+    for i in 0..c.inbound.len() {
+        if c.inbound[i].rpc_id == rpc_id {
+            c.inbound[i].cancelled = true
+            return .Some(c.inbound[i].call)
+        }
+    }
+    .None
+}
+
+priv fn correlator_record_cancelled(mut c: RequestCorrelator, call: CallId) {
+    if c.cancelled_inbound.len() >= CANCELLED_HISTORY_CAP {
+        let trimmed: Vec<CallId> = []
+        for i in 1..c.cancelled_inbound.len() {
+            trimmed.push(c.cancelled_inbound[i])
+        }
+        c.cancelled_inbound = trimmed
+    }
+    c.cancelled_inbound.push(call)
+}
+
+/// Removes and returns all pending inbound requests whose method equals `method` and
+/// whose `session_id` equals `session_id` (used to auto-cancel pending permissions on `session/cancel`).
+priv fn correlator_take_inbound_for_session_method(
+    mut c: RequestCorrelator,
+    session_id: str,
+    method: str,
+) -> Vec<PendingInbound> {
+    let matched: Vec<PendingInbound> = []
+    let kept: Vec<PendingInbound> = []
+    let old = std.mem.replace<Vec<PendingInbound>>(mut c.inbound, [])
+    for item in move old {
+        let is_match = item.method == method
+            && (item.session_id is .Some(sid) && sid == session_id)
+        if is_match {
+            correlator_record_cancelled(mut c, item.call)
+            matched.push(move item)
+        } else {
+            kept.push(move item)
+        }
+    }
+    c.inbound = kept
+    matched
+}
+
+/// Counts pending inbound requests matching `(session_id, method)`.
+priv fn correlator_count_inbound_for_session_method(
+    c: RequestCorrelator,
+    session_id: str,
+    method: str,
+) -> u64 {
+    let count = 0u64
+    for i in 0..c.inbound.len() {
+        if c.inbound[i].method == method {
+            if c.inbound[i].session_id is .Some(sid) && sid == session_id {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn correlator_is_inbound_cancelled(c: RequestCorrelator, call: CallId) -> bool {
+    for i in 0..c.inbound.len() {
+        if c.inbound[i].call == call {
+            return c.inbound[i].cancelled
+        }
+    }
+    for i in 0..c.cancelled_inbound.len() {
+        if c.cancelled_inbound[i] == call {
+            return true
+        }
+    }
+    false
+}

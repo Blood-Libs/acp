@@ -1,0 +1,365 @@
+/// Unit tests for `AgentSession` and `ClientSession` sans-I/O protocol state machines.
+namespace acp
+
+priv fn make_agent(
+    load_session: bool = false,
+    require_auth: bool = false,
+    max_in_flight: u64 = 16u64,
+) -> AgentSession fails { Error } {
+    let cfg = AgentSession.Config {
+        agent_info: Implementation.new("test-agent", "1.0.0"),
+        capabilities: AgentCapabilities {
+            load_session,
+            prompt_capabilities: PromptCapabilities {
+                image: true,
+                audio: false,
+                embedded_context: true,
+                meta: .None,
+            },
+            mcp_capabilities: McpCapabilities {},
+            session_capabilities: SessionCapabilities {
+                list: .Some(CapabilityFlag {}),
+                resume: .None,
+                close: .Some(CapabilityFlag {}),
+                delete: .None,
+                meta: .None,
+            },
+            auth: AgentAuthCapabilities {},
+            meta: .None,
+        },
+        auth_methods: if require_auth { [AuthMethod.agent("token", "API Token")] } else { [] },
+        supported_versions: [PROTOCOL_V1],
+        require_auth,
+        max_message_bytes: 16_384u64,
+        max_in_flight,
+    }
+    AgentSession.new(move cfg)?
+}
+
+priv fn make_client(
+    fs_read: bool = true,
+    fs_write: bool = true,
+    terminal: bool = true,
+    max_in_flight: u64 = 16u64,
+) -> ClientSession fails { Error } {
+    let cfg = ClientSession.Config {
+        client_info: Implementation.new("test-client", "1.0.0"),
+        capabilities: ClientCapabilities {
+            fs: FileSystemCapabilities {
+                read_text_file: fs_read,
+                write_text_file: fs_write,
+                meta: .None,
+            },
+            terminal,
+            auth: AuthCapabilities {},
+            meta: .None,
+        },
+        protocol_version: PROTOCOL_V1,
+        max_message_bytes: 16_384u64,
+        max_in_flight,
+    }
+    ClientSession.new(move cfg)?
+}
+
+priv fn take_one_rpc_response(frames: [Outbound]) -> jsonrpc.Response fails { jsonrpc.Error } {
+    assert frames.len() == 1u64
+    assert !has_embedded_newline(frames[0].bytes.view_of())
+    jsonrpc.parse_response_bytes(frames[0].bytes.view_of())?
+}
+
+priv fn init_agent_directly(mut agent: AgentSession) {
+    let init_frame = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":false},\"terminal\":false}}}"
+    let ev = agent.feed(init_frame)
+    assert ev is .Some(.Initialize { .. })
+    if ev is .Some(.Initialize { call, negotiated_version, .. }) {
+        assert negotiated_version == PROTOCOL_V1
+        assert agent.reply_initialize_default(call) == .Queued
+    }
+    let _ = agent.take_outbound()
+    assert agent.is_ready()
+}
+
+// -----------------------------------------------------------------------------
+// Handshake ordering & retry
+// -----------------------------------------------------------------------------
+
+test "AgentSession rejects session/new before initialize and allows retry after init error" {
+    let agent = make_agent()?
+
+    // Calling session/new before initialize returns -32600 Invalid Request.
+    let early = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/ws\",\"mcpServers\":[]}}"
+    assert agent.feed(early) is .None
+    let resp1 = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert resp1.id == jsonrpc.Id.int(1i64)
+    assert resp1.outcome is .Error(err) && err.code == ERR_INVALID_REQUEST
+
+    // Send initialize, then reject it with -32022 -> session returns to Uninitialized.
+    let init1 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":99}}"
+    let ev1 = agent.feed(init1)
+    assert ev1 is .Some(.Initialize { .. })
+    assert agent.phase() is .Initializing { .. }
+    if ev1 is .Some(.Initialize { call, .. }) {
+        // Duplicate initialize while first is still pending is rejected immediately.
+        let dup = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}"
+        assert agent.feed(dup) is .None
+        let dup_resp = take_one_rpc_response(agent.take_outbound().view_of())?
+        assert dup_resp.id == jsonrpc.Id.int(3i64)
+        assert dup_resp.outcome is .Error(err) && err.code == ERR_INVALID_REQUEST
+
+        assert agent.reply_error(call, rpc_unsupported_protocol_version(99u16, [1u16])) == .Queued
+        let err_resp = take_one_rpc_response(agent.take_outbound().view_of())?
+        assert err_resp.id == jsonrpc.Id.int(2i64)
+        assert err_resp.outcome is .Error(err) && err.code == ERR_UNSUPPORTED_PROTOCOL_VERSION
+    }
+    assert agent.phase() is .Uninitialized
+
+    // Retrying initialize with v1 now succeeds.
+    let init2 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}"
+    let ev2 = agent.feed(init2)
+    assert ev2 is .Some(.Initialize { .. })
+    if ev2 is .Some(.Initialize { call, .. }) {
+        assert agent.reply_initialize_default(call) == .Queued
+    }
+    let ok_resp = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert ok_resp.id == jsonrpc.Id.int(4i64)
+    assert ok_resp.outcome is .Result(_)
+    assert agent.is_ready()
+}
+
+test "ClientSession enforces handshake ordering and retries after initialize error" {
+    let client = make_client()?
+    let before = try client.new_session(NewSessionRequest.new("/ws"))
+    assert before is .Err(Error { kind: .InvalidState, .. })
+
+    let init_call = client.initialize()?
+    assert client.phase() is .Initializing { .. }
+    let dup = try client.initialize()
+    assert dup is .Err(Error { kind: .InvalidState, .. })
+    let _ = client.take_outbound()
+
+    // Simulate agent returning an error to initialize -> returns to Uninitialized.
+    let err_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\"}}"
+    let ev = client.feed(err_line)
+    assert ev is .Some(.ResponseError { call, error, .. })
+        && call == init_call
+        && error.code == ERR_UNSUPPORTED_PROTOCOL_VERSION
+    assert client.phase() is .Uninitialized
+
+    // Retry initialize works.
+    let _ = client.initialize()?
+    assert client.phase() is .Initializing { .. }
+}
+
+// -----------------------------------------------------------------------------
+// Auth gating, capabilities, session invariants
+// -----------------------------------------------------------------------------
+
+test "AgentSession gates session/new with -32000 AuthRequired when require_auth is true" {
+    let agent = make_agent(false, true, 16u64)?
+    init_agent_directly(mut agent)
+    assert !agent.is_authenticated()
+
+    let new_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/new\",\"params\":{\"cwd\":\"/ws\",\"mcpServers\":[]}}"
+    assert agent.feed(new_req) is .None
+    let resp = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert resp.outcome is .Error(err) && err.code == ERR_AUTH_REQUIRED
+
+    let auth_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"authenticate\",\"params\":{\"methodId\":\"token\"}}"
+    let ev = agent.feed(auth_req)
+    assert ev is .Some(.Authenticate { .. })
+    if ev is .Some(.Authenticate { call, request }) {
+        assert request.method_id == "token"
+        assert agent.reply_authenticate(call) == .Queued
+    }
+    let _ = agent.take_outbound()
+    assert agent.is_authenticated()
+
+    // Now session/new succeeds.
+    assert agent.feed(new_req) is .Some(.NewSession { .. })
+}
+
+test "AgentSession enforces capabilities, session existence, and single active prompt" {
+    let agent = make_agent(false, false, 16u64)?
+    init_agent_directly(mut agent)
+
+    // loadSession is false -> -32601 Method Not Found.
+    let load_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/load\",\"params\":{\"sessionId\":\"s1\",\"cwd\":\"/ws\",\"mcpServers\":[]}}"
+    assert agent.feed(load_req) is .None
+    let r_load = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_load.outcome is .Error(err) && err.code == ERR_METHOD_NOT_FOUND
+
+    // Prompt on unknown session -> -32002 Resource Not Found.
+    let prompt_unknown = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"missing\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}"
+    assert agent.feed(prompt_unknown) is .None
+    let r_missing = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_missing.outcome is .Error(err) && err.code == ERR_RESOURCE_NOT_FOUND
+
+    // Open session s1.
+    let new_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/new\",\"params\":{\"cwd\":\"/ws\",\"mcpServers\":[]}}"
+    let ev_new = agent.feed(new_req)
+    if ev_new is .Some(.NewSession { call, .. }) {
+        assert agent.reply_new_session(call, NewSessionResponse.new("s1")) == .Queued
+    }
+    let _ = agent.take_outbound()
+    assert agent.has_session("s1")
+
+    // Start prompt #1.
+    let p1 = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"first\"}]}}"
+    let ev_p1 = agent.feed(p1)
+    assert ev_p1 is .Some(.Prompt { .. })
+    assert agent.has_active_prompt("s1")
+
+    // Overlapping prompt #2 on same session -> -32600 Invalid Request.
+    let p2 = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"second\"}]}}"
+    assert agent.feed(p2) is .None
+    let r_dup = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_dup.id == jsonrpc.Id.int(14i64)
+    assert r_dup.outcome is .Error(err) && err.code == ERR_INVALID_REQUEST
+
+    // Wrong reply method does not consume the pending prompt call.
+    if ev_p1 is .Some(.Prompt { call, .. }) {
+        assert agent.reply_authenticate(call) == .Unknown
+        assert agent.has_active_prompt("s1")
+        assert agent.reply_prompt(call, PromptResponse.new(.EndTurn)) == .Queued
+    }
+    assert !agent.has_active_prompt("s1")
+    let _ = agent.take_outbound()
+
+    // Agent outbound callback gated by client capabilities (fs.writeTextFile was false).
+    let denied_write = try agent.write_text_file(WriteTextFileRequest.new("s1", "/a", "x"))
+    assert denied_write is .Err(Error { kind: .CapabilityUnsupported, .. })
+    let denied_term = try agent.create_terminal(CreateTerminalRequest.new("s1", "ls"))
+    assert denied_term is .Err(Error { kind: .CapabilityUnsupported, .. })
+    // fs.readTextFile was true -> allowed.
+    let _ = agent.read_text_file(ReadTextFileRequest.new("s1", "/a"))?
+}
+
+// -----------------------------------------------------------------------------
+// Malformed JSON, batches, ID preservation, max_in_flight, extensions, $/cancel_request
+// -----------------------------------------------------------------------------
+
+test "AgentSession handles malformed JSON, batches, unknown methods, invalid params, and IDs" {
+    let agent = make_agent()?
+    init_agent_directly(mut agent)
+
+    // Malformed JSON -> -32700 Parse Error.
+    assert agent.feed("{not valid json") is .None
+    let r_parse = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_parse.id == jsonrpc.Id.null()
+    assert r_parse.outcome is .Error(err) && err.code == ERR_PARSE_ERROR
+
+    // JSON-RPC batch -> -32600 Invalid Request.
+    assert agent.feed("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/list\",\"params\":{}}]") is .None
+    let r_batch = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_batch.outcome is .Error(err) && err.code == ERR_INVALID_REQUEST
+
+    // Unknown method -> -32601 Method Not Found, preserving string ID with escapes verbatim.
+    let unk = "{\"jsonrpc\":\"2.0\",\"id\":\"req-\\\"quote\\\"-1\",\"method\":\"bogus/method\",\"params\":{}}"
+    assert agent.feed(unk) is .None
+    let r_unk = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_unk.id == jsonrpc.Id.str("req-\"quote\"-1")
+    assert r_unk.outcome is .Error(err) && err.code == ERR_METHOD_NOT_FOUND
+
+    // Invalid params -> -32602 Invalid Params, preserving negative i64 ID.
+    let bad_params = "{\"jsonrpc\":\"2.0\",\"id\":-9007199254740991,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}"
+    assert agent.feed(bad_params) is .None
+    let r_params = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_params.id == jsonrpc.Id.int(-9007199254740991i64)
+    assert r_params.outcome is .Error(err) && err.code == ERR_INVALID_PARAMS
+
+    // Extension request (`_vendor/ping`) routes to AgentEvent.ExtRequest and replies cleanly.
+    let ext = "{\"jsonrpc\":\"2.0\",\"id\":\"ext-1\",\"method\":\"_vendor/ping\",\"params\":{\"v\":1}}"
+    let ev_ext = agent.feed(ext)
+    assert ev_ext is .Some(.ExtRequest { .. })
+    if ev_ext is .Some(.ExtRequest { call, request }) {
+        assert request.method == "_vendor/ping"
+        assert request.params.as_str() == "{\"v\":1}"
+        assert agent.reply_ext(call, ExtResponse { result: RawJson.parse("{\"pong\":true}")? }) == .Queued
+    }
+    let r_ext = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_ext.id == jsonrpc.Id.str("ext-1")
+    assert r_ext.outcome is .Result(raw) && raw == "{\"pong\":true}"
+}
+
+test "AgentSession enforces max_in_flight (-32004 Overloaded) and tracks $/cancel_request" {
+    let agent = make_agent(false, false, 1u64)?
+    init_agent_directly(mut agent)
+
+    // First in-flight request fills the single slot.
+    let req1 = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"session/list\",\"params\":{}}"
+    let ev1 = agent.feed(req1)
+    assert ev1 is .Some(.ListSessions { .. })
+    assert agent.inbound_in_flight() == 1u64
+
+    // Second concurrent request is rejected with -32004 Overloaded.
+    let req2 = "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"session/list\",\"params\":{}}"
+    assert agent.feed(req2) is .None
+    let r_over = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_over.id == jsonrpc.Id.int(101i64)
+    assert r_over.outcome is .Error(err) && err.code == ERR_OVERLOADED
+
+    // $/cancel_request marks call 100 as cooperatively cancelled while still allowing response.
+    let cancel_note = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":100}}"
+    let ev_cancel = agent.feed(cancel_note)
+    if ev1 is .Some(.ListSessions { call, .. }) {
+        assert ev_cancel is .Some(.RequestCancelled { call: .Some(c), .. }) && c == call
+        assert agent.is_call_cancelled(call)
+        assert agent.reply_error(call, rpc_request_cancelled()) == .Queued
+    }
+    let r_cancel = take_one_rpc_response(agent.take_outbound().view_of())?
+    assert r_cancel.id == jsonrpc.Id.int(100i64)
+    assert r_cancel.outcome is .Error(err) && err.code == ERR_REQUEST_CANCELLED
+    assert agent.inbound_in_flight() == 0u64
+}
+
+test "ClientSession enforces negotiated agent capabilities and declared client callback capabilities" {
+    // Client advertises fs.readTextFile=false, fs.writeTextFile=false, terminal=false.
+    let client = make_client(false, false, false, 16u64)?
+    // Premature agent -> client callback before initialize is rejected with -32600.
+    let prem = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"s1\",\"path\":\"/a\"}}"
+    assert client.feed(prem) is .None
+    let r_prem = take_one_rpc_response(client.take_outbound().view_of())?
+    assert r_prem.outcome is .Error(err) && err.code == ERR_INVALID_REQUEST
+
+    let init_call = client.initialize()?
+    let _ = client.take_outbound()
+    // Agent advertises minimal capabilities (loadSession=false, promptCapabilities all false, no sessionCapabilities).
+    let init_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{}},\"authMethods\":[]}}"
+    let ev = client.feed(init_resp)
+    assert ev is .Some(.Initialized { call, .. }) && call == init_call
+    assert client.is_ready()
+
+    // Capability checks on Client -> Agent methods.
+    assert (try client.load_session(LoadSessionRequest.new("s1", "/ws")))
+        is .Err(Error { kind: .CapabilityUnsupported, .. })
+    assert (try client.list_sessions())
+        is .Err(Error { kind: .CapabilityUnsupported, .. })
+    assert (try client.close_session(CloseSessionRequest { session_id: "s1", meta: .None }))
+        is .Err(Error { kind: .CapabilityUnsupported, .. })
+    assert (try client.resume_session(ResumeSessionRequest {
+        session_id: "s1", cwd: "/ws", mcp_servers: [], system_prompt: .None, meta: .None,
+    })) is .Err(Error { kind: .CapabilityUnsupported, .. })
+    assert (try client.delete_session(DeleteSessionRequest { session_id: "s1", meta: .None }))
+        is .Err(Error { kind: .CapabilityUnsupported, .. })
+
+    // Prompt content capability checks (image, audio, embeddedContext).
+    assert (try client.prompt(PromptRequest.new("s1", [ContentBlock.image("AA==", "image/png")])))
+        is .Err(Error { kind: .CapabilityUnsupported, .. })
+    assert (try client.prompt(PromptRequest.new("s1", [ContentBlock.audio("AA==", "audio/wav")])))
+        is .Err(Error { kind: .CapabilityUnsupported, .. })
+    assert (try client.prompt(PromptRequest.new("s1", [ContentBlock.embedded_text("x", "file:///x")])))
+        is .Err(Error { kind: .CapabilityUnsupported, .. })
+
+    // Agent -> Client callbacks for unadvertised capabilities return -32601 Method Not Found.
+    let cb_read = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"s1\",\"path\":\"/a\"}}"
+    assert client.feed(cb_read) is .None
+    let r_read = take_one_rpc_response(client.take_outbound().view_of())?
+    assert r_read.id == jsonrpc.Id.int(2i64)
+    assert r_read.outcome is .Error(err) && err.code == ERR_METHOD_NOT_FOUND
+
+    let cb_term = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"terminal/create\",\"params\":{\"sessionId\":\"s1\",\"command\":\"sh\"}}"
+    assert client.feed(cb_term) is .None
+    let r_term = take_one_rpc_response(client.take_outbound().view_of())?
+    assert r_term.id == jsonrpc.Id.int(3i64)
+    assert r_term.outcome is .Error(err) && err.code == ERR_METHOD_NOT_FOUND
+}

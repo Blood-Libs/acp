@@ -1,0 +1,14 @@
+/// `acp`: pure-Blood, zero-unsafe, sans-I/O Agent Client Protocol (ACP) SDK
+/// layered on `pkg/jsonrpc` (`namespace acp`).
+Package {
+    name: "acp"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

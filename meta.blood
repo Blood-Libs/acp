@@ -1,0 +1,304 @@
+/// Sealed, validated, compact RFC 8259 JSON wrappers for ACP `_meta` objects and arbitrary raw values,
+/// plus internal tagged-enum wire codec helpers.
+namespace acp
+
+/// Strictly validates `bytes` as one RFC 8259 JSON value (UTF-8, no lone surrogates, bounded depth,
+/// no trailing data) and strips ASCII JSON whitespace outside strings, preserving exact lexemes.
+priv fn compact_json_bytes(bytes: [u8]) -> str fails { jsonrpc.Error } {
+    jsonrpc.validate_json_value_bytes(bytes)?
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let in_string = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_string {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+            out.push_byte(b)
+        } else if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Validated, compact JSON object carried by ACP `_meta` extension properties.
+///
+/// Guaranteed to be a syntactically valid RFC 8259 JSON object (`{...}`) containing no unescaped
+/// `\r` or `\n` bytes, preserving exact number lexemes and arbitrary extension keys.
+@derive(Eq, Show)
+pub struct Meta {
+    priv raw: str
+}
+
+/// Returns an empty `_meta` object (`"{}"`).
+pub fn Meta.empty() -> Meta {
+    Meta { raw: "{}" }
+}
+
+/// Parses, validates, and compacts `raw` as an ACP `_meta` JSON object.
+pub fn Meta.parse(raw: str) -> Meta fails { Error } {
+    let compact = compact_json_bytes(raw) catch {
+        err => fail Error { kind: .InvalidMeta, message: err.message },
+    }
+    if compact.is_empty() || compact.byte(0) != '{' {
+        fail Error { kind: .InvalidMeta, message: "_meta must be a JSON object" }
+    }
+    Meta { raw: compact }
+}
+
+/// Builds a `Meta` from a `std.json.Value`, requiring `value.is_object()`.
+pub fn Meta.from_value(value: std.json.Value) -> Meta fails { Error } {
+    if !value.is_object() {
+        fail Error { kind: .InvalidMeta, message: "_meta must be a JSON object" }
+    }
+    Meta { raw: value.encode() }
+}
+
+/// Builds a `Meta` by encoding `value` with `std.Json` and verifying it encodes as a JSON object.
+pub fn Meta.from_typed<T: std.Json>(value: T) -> Meta fails { Error } {
+    Meta.parse(std.json.encode<T>(value))?
+}
+
+/// Borrows the compact UTF-8 JSON text of `m`.
+pub fn Meta.as_str(m: Meta) -> view str from { m } {
+    m.raw
+}
+
+/// Borrows the compact UTF-8 JSON bytes of `m`.
+pub fn Meta.as_bytes(m: Meta) -> [u8] from { m } {
+    m.raw
+}
+
+/// Parses `m` into a `std.json.Value` DOM tree for inspection.
+pub fn Meta.to_value(m: Meta) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(m.raw)?
+}
+
+impl std.Json for Meta {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, x.raw)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Meta fails { std.json.Bad } {
+        std.Json.from_json_at<Meta>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Meta fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start >= bytes.len() {
+            fail std.json.Bad { at: start, field: .None, expected: "acp.Meta", found: .End }
+        }
+        if bytes[start] != '{' {
+            let probe = start
+            fail std.json.Bad {
+                at: start,
+                field: .None,
+                expected: "JSON object for _meta",
+                found: std.json.lex(bytes, mut probe),
+            }
+        }
+        let end = start
+        std.json.skip_value_at(bytes, mut end, depth)?
+        let compact = compact_json_bytes(bytes[start..end]) catch {
+            _ => fail std.json.Bad { at: start, field: .None, expected: "acp.Meta", found: .Other },
+        }
+        at = end
+        Meta { raw: compact }
+    }
+    fn absent() -> Meta fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.Meta", found: .Missing }
+    }
+}
+
+/// Validated, compact RFC 8259 JSON value for opaque ACP payloads (`rawInput`, `rawOutput`,
+/// extension request/notification params, extension responses, and structured error data).
+@derive(Eq, Show)
+pub struct RawJson {
+    priv raw: str
+}
+
+/// Returns JSON `null` as a `RawJson`.
+pub fn RawJson.null() -> RawJson {
+    RawJson { raw: "null" }
+}
+
+/// Returns an empty JSON object `{}` as a `RawJson`.
+pub fn RawJson.empty_object() -> RawJson {
+    RawJson { raw: "{}" }
+}
+
+/// Parses, validates, and compacts `raw` as any RFC 8259 JSON value.
+pub fn RawJson.parse(raw: str) -> RawJson fails { Error } {
+    let compact = compact_json_bytes(raw) catch {
+        err => fail Error { kind: .InvalidJson, message: err.message },
+    }
+    RawJson { raw: compact }
+}
+
+/// Encodes `value` using `std.Json` into a `RawJson`.
+pub fn RawJson.from_typed<T: std.Json>(value: T) -> RawJson fails { Error } {
+    RawJson.parse(std.json.encode<T>(value))?
+}
+
+/// Converts a `std.json.Value` into a compact `RawJson`.
+pub fn RawJson.from_value(value: std.json.Value) -> RawJson {
+    RawJson { raw: value.encode() }
+}
+
+/// Borrows the compact UTF-8 JSON text of `r`.
+pub fn RawJson.as_str(r: RawJson) -> view str from { r } {
+    r.raw
+}
+
+/// Borrows the compact UTF-8 JSON bytes of `r`.
+pub fn RawJson.as_bytes(r: RawJson) -> [u8] from { r } {
+    r.raw
+}
+
+/// Decodes `r` into a typed `std.Json` value.
+pub fn RawJson.decode<T: std.Json>(r: RawJson) -> T fails { std.json.Bad } {
+    std.json.decode<T>(r.raw)?
+}
+
+/// Parses `r` into a `std.json.Value` DOM tree.
+pub fn RawJson.to_value(r: RawJson) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r.raw)?
+}
+
+impl std.Json for RawJson {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, x.raw)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RawJson fails { std.json.Bad } {
+        std.Json.from_json_at<RawJson>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RawJson fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start >= bytes.len() {
+            fail std.json.Bad { at: start, field: .None, expected: "acp.RawJson", found: .End }
+        }
+        let end = start
+        std.json.skip_value_at(bytes, mut end, depth)?
+        let compact = compact_json_bytes(bytes[start..end]) catch {
+            _ => fail std.json.Bad { at: start, field: .None, expected: "acp.RawJson", found: .Other },
+        }
+        at = end
+        RawJson { raw: compact }
+    }
+    fn absent() -> RawJson fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.RawJson", found: .Missing }
+    }
+}
+
+/// Writes an internally tagged JSON object (`{"<tag_key>":"<tag_value>",...}`) by flattening
+/// the JSON object encoded from `payload`.
+priv fn put_tagged_object<T: std.Json>(
+    tag_key: str,
+    tag_value: str,
+    payload: T,
+    mut out: [u8],
+    mut at: u64,
+) {
+    let body = std.json.encode<T>(payload)
+    std.json.put(mut out, mut at, "{")
+    std.json.put_str(mut out, mut at, tag_key)
+    std.json.put(mut out, mut at, ":")
+    std.json.put_str(mut out, mut at, tag_value)
+    if body.len() > 2u64 && body.byte(0) == '{' && body.byte(body.len() - 1u64) == '}' {
+        std.json.put(mut out, mut at, ",")
+        std.json.put(mut out, mut at, body[1u64..body.len()])
+    } else {
+        std.json.put(mut out, mut at, "}")
+    }
+}
+
+/// Writes a unit internally tagged JSON object (`{"<tag_key>":"<tag_value>"}`).
+priv fn put_tagged_unit(tag_key: str, tag_value: str, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "{")
+    std.json.put_str(mut out, mut at, tag_key)
+    std.json.put(mut out, mut at, ":")
+    std.json.put_str(mut out, mut at, tag_value)
+    std.json.put(mut out, mut at, "}")
+}
+
+/// Scans an object at `bytes[at..]` and returns `(start, end)` bounds of the complete JSON object,
+/// advancing `at` to `end`.
+priv fn scan_object_bounds(bytes: [u8], mut at: u64, depth: u64, expected: str) -> (u64, u64) fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start >= bytes.len() {
+        fail std.json.Bad { at: start, field: .None, expected: expected.clone(), found: .End }
+    }
+    if bytes[start] != '{' {
+        let probe = start
+        fail std.json.Bad { at: start, field: .None, expected: expected.clone(), found: std.json.lex(bytes, mut probe) }
+    }
+    let end = start
+    std.json.skip_value_at(bytes, mut end, depth)?
+    at = end
+    (start, end)
+}
+
+/// Looks up a string field `key` inside a top-level JSON object slice `obj`.
+/// Returns `.None` if the key is absent; fails `std.json.Bad` if present with a non-string value.
+priv fn read_object_tag_opt(obj: [u8], key: str) -> Option<str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(obj)
+    let found: Option<str> = .None
+    loop {
+        let step = cur.next_field()?
+        let .Some(field) = step else { break }
+        if field.key_eq(key) {
+            let tag = field.value.as_str()?
+            found = .Some(tag)
+        }
+    }
+    found
+}
+
+/// Looks up a required string field `key` inside a top-level JSON object slice `obj`.
+priv fn read_object_tag(obj: [u8], key: str, base_at: u64) -> str fails { std.json.Bad } {
+    match read_object_tag_opt(obj, key)? {
+        .Some(v) => v,
+        .None => fail std.json.Bad {
+            at: base_at,
+            field: .Some(key.clone()),
+            expected: "tag string",
+            found: .Missing,
+        },
+    }
+}
+
+/// Reports whether a top-level JSON object slice `obj` contains field `key`.
+priv fn object_has_field(obj: [u8], key: str) -> bool fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(obj)
+    loop {
+        let step = cur.next_field()?
+        let .Some(field) = step else { break }
+        if field.key_eq(key) {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes `bytes` as `T`, treating JSON `null` as `fallback` (ACP `default_on_null` responses).
+priv fn decode_or_default_on_null<T: std.Json>(bytes: [u8], move fallback: T) -> T fails { std.json.Bad } {
+    let p = std.json.skip_ws(bytes, 0u64)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let after = p
+        let tok = std.json.lex(bytes, mut after)
+        if tok is .Null {
+            let tail = std.json.skip_ws(bytes, after)
+            if tail == bytes.len() {
+                return fallback
+            }
+        }
+    }
+    std.json.decode_bytes<T>(bytes)?
+}

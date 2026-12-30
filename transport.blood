@@ -1,0 +1,467 @@
+/// Generic NDJSON transport service (`AcpTransport`), deterministic in-memory `LoopbackTransport`
+/// layer (`caps: []`, `0 unsafe`, WASM-ready), and sans-I/O session drivers (`ClientTransport`, `AgentTransport`).
+namespace acp
+
+/// Default read chunk size for transport polling (64 KiB).
+pub const DEFAULT_READ_CHUNK_BYTES: u64 = 65_536u64
+
+/// Identifies which end of a bidirectional ACP link is sending or receiving bytes.
+@derive(Copy, Eq, Hash, Show)
+pub enum Endpoint {
+    Client
+    Agent
+}
+
+/// Abstract bidirectional byte transport for ACP NDJSON streams.
+///
+/// Pure core code only depends on `service AcpTransport` (`caps: []`), keeping the SDK
+/// transport-agnostic and WASM-ready. Hosts provide a `layer` backed by stdio, child processes,
+/// sockets, WebSockets, or `LoopbackTransport` for deterministic in-memory E2E testing.
+pub service AcpTransport {
+    /// Writes raw bytes from `from` toward the remote peer.
+    fn send_bytes(from: Endpoint, data: [u8]) fails { Error }
+    /// Reads up to `max_bytes` of buffered bytes addressed to `to`.
+    /// Returns `.None` when no bytes are currently available (non-blocking poll).
+    fn recv_bytes(to: Endpoint, max_bytes: u64) -> Option<Vec<u8>> fails { Error }
+    /// Closes the outbound write half of `side` (signaling EOF to the peer).
+    fn close(side: Endpoint)
+    /// Reports whether the peer writing to `to` has closed its stream and all bytes were drained.
+    fn is_eof(to: Endpoint) -> bool
+}
+
+/// Deterministic inspection and fault-injection interface paired with `LoopbackTransport`.
+pub service LoopbackControl {
+    /// Caps bytes returned per `recv_bytes` call (`0` = unlimited) to test fragmented NDJSON framing.
+    fn set_chunk_limit(limit: u64)
+    /// Injects raw bytes directly into `to`'s inbound queue (for framing/error/fuzz tests).
+    fn inject_raw(to: Endpoint, data: [u8])
+    /// Returns a snapshot of every raw byte payload written by `from`.
+    fn sent_chunks(from: Endpoint) -> Vec<str>
+    /// Clears both byte queues, EOF flags, chunk limit, and recorded transcripts.
+    fn reset()
+}
+
+priv struct PipeQueue {
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv closed: bool
+}
+
+priv fn PipeQueue.new() -> PipeQueue {
+    PipeQueue { buf: std.bytes.Bytes.new(), pos: 0u64, closed: false }
+}
+
+priv fn PipeQueue.push(mut q: PipeQueue, data: [u8]) {
+    if !data.is_empty() {
+        q.buf.push_bytes(data)
+    }
+}
+
+priv fn PipeQueue.read_up_to(mut q: PipeQueue, limit: u64) -> Option<Vec<u8>> {
+    let avail = q.buf.len() - q.pos
+    if avail == 0u64 {
+        return .None
+    }
+    let take = if limit > 0u64 && limit < avail { limit } else { avail }
+    let out = q.buf.view_range(q.pos, q.pos + take).to_vec()
+    q.pos += take
+    if q.pos >= q.buf.len() {
+        q.buf.clear()
+        q.pos = 0u64
+    }
+    .Some(out)
+}
+
+priv fn PipeQueue.is_eof(q: PipeQueue) -> bool {
+    q.closed && q.pos >= q.buf.len()
+}
+
+priv struct LoopbackState {
+    priv client_to_agent: PipeQueue
+    priv agent_to_client: PipeQueue
+    priv client_sent: Vec<str>
+    priv agent_sent: Vec<str>
+    priv chunk_limit: u64
+}
+
+priv fn empty_loopback_state() -> LoopbackState {
+    LoopbackState {
+        client_to_agent: PipeQueue.new(),
+        agent_to_client: PipeQueue.new(),
+        client_sent: [],
+        agent_sent: [],
+        chunk_limit: 0u64,
+    }
+}
+
+priv fn bytes_to_str_lossy(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b.into_str_lossy()
+}
+
+/// Deterministic in-memory bidirectional ACP transport layer (`caps: []`, zero `unsafe`).
+///
+/// Each `provide { LoopbackTransport } { ... }` allocates a fresh isolated client ↔ agent pipe
+/// pair that is automatically released when the scope exits.
+pub layer LoopbackTransport: AcpTransport, LoopbackControl {
+    let state: std.sync.Mutex<LoopbackState> = std.sync.Mutex.new<LoopbackState>(empty_loopback_state())
+
+    fn send_bytes(from: Endpoint, data: [u8]) fails { Error } {
+        let ok = state.with { mut st =>
+            match from {
+                .Client => {
+                    if st.client_to_agent.closed {
+                        false
+                    } else {
+                        st.client_to_agent.push(data)
+                        st.client_sent.push(bytes_to_str_lossy(data))
+                        true
+                    }
+                }
+                .Agent => {
+                    if st.agent_to_client.closed {
+                        false
+                    } else {
+                        st.agent_to_client.push(data)
+                        st.agent_sent.push(bytes_to_str_lossy(data))
+                        true
+                    }
+                }
+            }
+        }
+        if !ok {
+            fail Error { kind: .TransportClosed, message: "loopback transport write half is closed" }
+        }
+    }
+
+    fn recv_bytes(to: Endpoint, max_bytes: u64) -> Option<Vec<u8>> fails { Error } {
+        state.with { mut st =>
+            let eff = if st.chunk_limit > 0u64 && (max_bytes == 0u64 || st.chunk_limit < max_bytes) {
+                st.chunk_limit
+            } else {
+                max_bytes
+            }
+            match to {
+                .Client => st.agent_to_client.read_up_to(eff),
+                .Agent => st.client_to_agent.read_up_to(eff),
+            }
+        }
+    }
+
+    fn close(side: Endpoint) {
+        state.with { mut st =>
+            match side {
+                .Client => { st.client_to_agent.closed = true }
+                .Agent => { st.agent_to_client.closed = true }
+            }
+        }
+    }
+
+    fn is_eof(to: Endpoint) -> bool {
+        state.with { mut st =>
+            match to {
+                .Client => st.agent_to_client.is_eof(),
+                .Agent => st.client_to_agent.is_eof(),
+            }
+        }
+    }
+
+    fn set_chunk_limit(limit: u64) {
+        state.with { mut st => st.chunk_limit = limit }
+    }
+
+    fn inject_raw(to: Endpoint, data: [u8]) {
+        state.with { mut st =>
+            match to {
+                .Client => st.agent_to_client.push(data),
+                .Agent => st.client_to_agent.push(data),
+            }
+        }
+    }
+
+    fn sent_chunks(from: Endpoint) -> Vec<str> {
+        state.with { mut st =>
+            match from {
+                .Client => st.client_sent.clone(),
+                .Agent => st.agent_sent.clone(),
+            }
+        }
+    }
+
+    fn reset() {
+        state.with { mut st =>
+            st = empty_loopback_state()
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Generic NDJSON Endpoint Drivers over `service AcpTransport`
+// -----------------------------------------------------------------------------
+
+/// NDJSON framing driver connecting a `ClientSession` to any `service AcpTransport`.
+pub struct ClientTransport {
+    priv framer: LineFramer
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv write_buf: std.bytes.Bytes
+    priv read_chunk_bytes: u64
+    priv eof_flushed: bool
+}
+
+/// Creates a `ClientTransport` sized for `max_message_bytes`.
+pub fn ClientTransport.new(
+    max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES,
+    read_chunk_bytes: u64 = DEFAULT_READ_CHUNK_BYTES,
+) -> ClientTransport fails { Error } {
+    if read_chunk_bytes == 0u64 {
+        fail Error { kind: .InvalidConfig, message: "read_chunk_bytes must be greater than 0" }
+    }
+    ClientTransport {
+        framer: LineFramer.new(max_message_bytes)?,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0u64,
+        line_buf: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.new(),
+        read_chunk_bytes,
+        eof_flushed: false,
+    }
+}
+
+/// Flushes all queued outbound frames from `session` into `AcpTransport` as `\n`-delimited NDJSON.
+pub fn ClientTransport.flush(
+    mut t: ClientTransport,
+    mut session: ClientSession,
+) -> u64 needs { AcpTransport } fails { Error } {
+    if !session.has_outbound() {
+        return 0u64
+    }
+    let frames = session.take_outbound()
+    let count = frames.len()
+    for frame in move frames {
+        t.write_buf.clear()
+        encode_ndjson_line_into(frame.bytes.view_of(), mut t.write_buf)?
+        AcpTransport.send_bytes(.Client, t.write_buf.view_of())?
+    }
+    count
+}
+
+/// Flushes outbound frames, reads available NDJSON bytes for the client, and returns the next `ClientEvent`.
+pub fn ClientTransport.poll(
+    mut t: ClientTransport,
+    mut session: ClientSession,
+) -> Option<ClientEvent> needs { AcpTransport } fails { Error } {
+    loop {
+        let _ = t.flush(mut session)?
+        if t.read_pos < t.read_buf.len() {
+            let step = t.framer.feed(
+                t.read_buf.view_range(t.read_pos, t.read_buf.len()),
+                mut t.line_buf,
+            )
+            match step {
+                .Line(consumed) => {
+                    t.read_pos += consumed
+                    if t.read_pos >= t.read_buf.len() {
+                        t.read_buf.clear()
+                        t.read_pos = 0u64
+                    }
+                    let ev = session.feed(t.line_buf.view_of())
+                    let _ = t.flush(mut session)?
+                    if ev is .Some(_) {
+                        return ev
+                    }
+                    continue
+                }
+                .TooLong(consumed) => {
+                    t.read_pos += consumed
+                    if t.read_pos >= t.read_buf.len() {
+                        t.read_buf.clear()
+                        t.read_pos = 0u64
+                    }
+                    session.reject_oversized()
+                    let _ = t.flush(mut session)?
+                    continue
+                }
+                .NeedMore => {
+                    t.read_buf.clear()
+                    t.read_pos = 0u64
+                }
+            }
+        }
+        match AcpTransport.recv_bytes(.Client, t.read_chunk_bytes)? {
+            .Some(chunk) => {
+                if !chunk.is_empty() {
+                    t.read_buf.push_bytes(chunk.view_of())
+                    continue
+                }
+                return .None
+            }
+            .None => {
+                if !t.eof_flushed && AcpTransport.is_eof(.Client) {
+                    t.eof_flushed = true
+                    match t.framer.finish_into(mut t.line_buf) {
+                        .Line => {
+                            let ev = session.feed(t.line_buf.view_of())
+                            let _ = t.flush(mut session)?
+                            return ev
+                        }
+                        .TooLong => {
+                            session.reject_oversized()
+                            let _ = t.flush(mut session)?
+                            return .None
+                        }
+                        .Empty => return .None,
+                    }
+                }
+                return .None
+            }
+        }
+    }
+}
+
+/// Drains all currently deliverable `ClientEvent`s from `AcpTransport` into a `Vec`.
+pub fn ClientTransport.drain_events(
+    mut t: ClientTransport,
+    mut session: ClientSession,
+) -> Vec<ClientEvent> needs { AcpTransport } fails { Error } {
+    let events: Vec<ClientEvent> = []
+    while t.poll(mut session)? is .Some(ev) {
+        events.push(move ev)
+    }
+    events
+}
+
+/// NDJSON framing driver connecting an `AgentSession` to any `service AcpTransport`.
+pub struct AgentTransport {
+    priv framer: LineFramer
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv write_buf: std.bytes.Bytes
+    priv read_chunk_bytes: u64
+    priv eof_flushed: bool
+}
+
+/// Creates an `AgentTransport` sized for `max_message_bytes`.
+pub fn AgentTransport.new(
+    max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES,
+    read_chunk_bytes: u64 = DEFAULT_READ_CHUNK_BYTES,
+) -> AgentTransport fails { Error } {
+    if read_chunk_bytes == 0u64 {
+        fail Error { kind: .InvalidConfig, message: "read_chunk_bytes must be greater than 0" }
+    }
+    AgentTransport {
+        framer: LineFramer.new(max_message_bytes)?,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0u64,
+        line_buf: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.new(),
+        read_chunk_bytes,
+        eof_flushed: false,
+    }
+}
+
+/// Flushes all queued outbound frames from `session` into `AcpTransport` as `\n`-delimited NDJSON.
+pub fn AgentTransport.flush(
+    mut t: AgentTransport,
+    mut session: AgentSession,
+) -> u64 needs { AcpTransport } fails { Error } {
+    if !session.has_outbound() {
+        return 0u64
+    }
+    let frames = session.take_outbound()
+    let count = frames.len()
+    for frame in move frames {
+        t.write_buf.clear()
+        encode_ndjson_line_into(frame.bytes.view_of(), mut t.write_buf)?
+        AcpTransport.send_bytes(.Agent, t.write_buf.view_of())?
+    }
+    count
+}
+
+/// Flushes outbound frames, reads available NDJSON bytes for the agent, and returns the next `AgentEvent`.
+pub fn AgentTransport.poll(
+    mut t: AgentTransport,
+    mut session: AgentSession,
+) -> Option<AgentEvent> needs { AcpTransport } fails { Error } {
+    loop {
+        let _ = t.flush(mut session)?
+        if t.read_pos < t.read_buf.len() {
+            let step = t.framer.feed(
+                t.read_buf.view_range(t.read_pos, t.read_buf.len()),
+                mut t.line_buf,
+            )
+            match step {
+                .Line(consumed) => {
+                    t.read_pos += consumed
+                    if t.read_pos >= t.read_buf.len() {
+                        t.read_buf.clear()
+                        t.read_pos = 0u64
+                    }
+                    let ev = session.feed(t.line_buf.view_of())
+                    let _ = t.flush(mut session)?
+                    if ev is .Some(_) {
+                        return ev
+                    }
+                    continue
+                }
+                .TooLong(consumed) => {
+                    t.read_pos += consumed
+                    if t.read_pos >= t.read_buf.len() {
+                        t.read_buf.clear()
+                        t.read_pos = 0u64
+                    }
+                    session.reject_oversized()
+                    let _ = t.flush(mut session)?
+                    continue
+                }
+                .NeedMore => {
+                    t.read_buf.clear()
+                    t.read_pos = 0u64
+                }
+            }
+        }
+        match AcpTransport.recv_bytes(.Agent, t.read_chunk_bytes)? {
+            .Some(chunk) => {
+                if !chunk.is_empty() {
+                    t.read_buf.push_bytes(chunk.view_of())
+                    continue
+                }
+                return .None
+            }
+            .None => {
+                if !t.eof_flushed && AcpTransport.is_eof(.Agent) {
+                    t.eof_flushed = true
+                    match t.framer.finish_into(mut t.line_buf) {
+                        .Line => {
+                            let ev = session.feed(t.line_buf.view_of())
+                            let _ = t.flush(mut session)?
+                            return ev
+                        }
+                        .TooLong => {
+                            session.reject_oversized()
+                            let _ = t.flush(mut session)?
+                            return .None
+                        }
+                        .Empty => return .None,
+                    }
+                }
+                return .None
+            }
+        }
+    }
+}
+
+/// Drains all currently deliverable `AgentEvent`s from `AcpTransport` into a `Vec`.
+pub fn AgentTransport.drain_events(
+    mut t: AgentTransport,
+    mut session: AgentSession,
+) -> Vec<AgentEvent> needs { AcpTransport } fails { Error } {
+    let events: Vec<AgentEvent> = []
+    while t.poll(mut session)? is .Some(ev) {
+        events.push(move ev)
+    }
+    events
+}

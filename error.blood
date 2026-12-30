@@ -1,0 +1,267 @@
+/// ACP error codes, JSON-RPC 2.0 error builders, and host-side SDK error types.
+namespace acp
+
+/// Standard JSON-RPC 2.0 error codes (re-exported constants matching `pkg/jsonrpc`).
+pub const ERR_PARSE_ERROR: i32 = jsonrpc.ERR_PARSE_ERROR
+pub const ERR_INVALID_REQUEST: i32 = jsonrpc.ERR_INVALID_REQUEST
+pub const ERR_METHOD_NOT_FOUND: i32 = jsonrpc.ERR_METHOD_NOT_FOUND
+pub const ERR_INVALID_PARAMS: i32 = jsonrpc.ERR_INVALID_PARAMS
+pub const ERR_INTERNAL_ERROR: i32 = jsonrpc.ERR_INTERNAL_ERROR
+
+/// ACP / LSP request cancellation error code (`-32800`).
+pub const ERR_REQUEST_CANCELLED: i32 = -32800i32
+
+/// ACP authentication required error code (`-32000`).
+pub const ERR_AUTH_REQUIRED: i32 = -32000i32
+
+/// ACP resource or session not found error code (`-32002`).
+pub const ERR_RESOURCE_NOT_FOUND: i32 = -32002i32
+
+/// ACP quota exceeded error code (`-32003`).
+pub const ERR_QUOTA_EXCEEDED: i32 = -32003i32
+
+/// ACP receiver overloaded error code (`-32004`).
+pub const ERR_OVERLOADED: i32 = -32004i32
+
+/// ACP unsupported protocol version error code (`-32022`).
+pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022i32
+
+/// Default maximum inbound NDJSON message size in bytes (4 MiB).
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 4_194_304u64
+
+/// Default maximum concurrent in-flight requests tracked per direction.
+pub const DEFAULT_MAX_IN_FLIGHT: u64 = 64u64
+
+/// Classification of an ACP error code on the wire.
+@derive(Copy, Eq, Hash, Show)
+pub enum ErrorCode {
+    ParseError
+    InvalidRequest
+    MethodNotFound
+    InvalidParams
+    InternalError
+    RequestCancelled
+    AuthRequired
+    ResourceNotFound
+    QuotaExceeded
+    Overloaded
+    UnsupportedProtocolVersion
+    Other { code: i32 }
+}
+
+/// Converts a raw JSON-RPC `i32` code into an `ErrorCode`.
+pub fn ErrorCode.from_i32(code: i32) -> ErrorCode {
+    match code {
+        -32700i32 => .ParseError,
+        -32600i32 => .InvalidRequest,
+        -32601i32 => .MethodNotFound,
+        -32602i32 => .InvalidParams,
+        -32603i32 => .InternalError,
+        -32800i32 => .RequestCancelled,
+        -32000i32 => .AuthRequired,
+        -32002i32 => .ResourceNotFound,
+        -32003i32 => .QuotaExceeded,
+        -32004i32 => .Overloaded,
+        -32022i32 => .UnsupportedProtocolVersion,
+        other => .Other(other),
+    }
+}
+
+/// Converts an `ErrorCode` back to its JSON-RPC wire `i32` value.
+pub fn ErrorCode.to_i32(code: ErrorCode) -> i32 {
+    match code {
+        .ParseError => ERR_PARSE_ERROR,
+        .InvalidRequest => ERR_INVALID_REQUEST,
+        .MethodNotFound => ERR_METHOD_NOT_FOUND,
+        .InvalidParams => ERR_INVALID_PARAMS,
+        .InternalError => ERR_INTERNAL_ERROR,
+        .RequestCancelled => ERR_REQUEST_CANCELLED,
+        .AuthRequired => ERR_AUTH_REQUIRED,
+        .ResourceNotFound => ERR_RESOURCE_NOT_FOUND,
+        .QuotaExceeded => ERR_QUOTA_EXCEEDED,
+        .Overloaded => ERR_OVERLOADED,
+        .UnsupportedProtocolVersion => ERR_UNSUPPORTED_PROTOCOL_VERSION,
+        .Other(raw) => raw,
+    }
+}
+
+/// Returns the canonical human-readable ACP message for `code`.
+pub fn ErrorCode.default_message(code: ErrorCode) -> str {
+    match code {
+        .ParseError => "Parse error",
+        .InvalidRequest => "Invalid request",
+        .MethodNotFound => "Method not found",
+        .InvalidParams => "Invalid params",
+        .InternalError => "Internal error",
+        .RequestCancelled => "Request cancelled",
+        .AuthRequired => "Authentication required",
+        .ResourceNotFound => "Resource not found",
+        .QuotaExceeded => "Quota exceeded",
+        .Overloaded => "Overloaded",
+        .UnsupportedProtocolVersion => "Unsupported protocol version",
+        .Other(_) => "Unknown error",
+    }
+}
+
+impl std.Json for ErrorCode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.to_i32(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ErrorCode fails { std.json.Bad } {
+        std.Json.from_json_at<ErrorCode>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ErrorCode fails { std.json.Bad } {
+        let code = std.Json.from_json_at<i32>(bytes, mut at, depth)?
+        ErrorCode.from_i32(code)
+    }
+    fn absent() -> ErrorCode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.ErrorCode", found: .Missing }
+    }
+}
+
+/// Builds a JSON-RPC `RpcError` from an `ErrorCode` using its default ACP message.
+pub fn rpc_error(code: ErrorCode) -> jsonrpc.RpcError {
+    jsonrpc.RpcError {
+        code: code.to_i32(),
+        message: code.default_message(),
+        data: .None,
+    }
+}
+
+/// Builds a JSON-RPC `-32700` Parse error.
+pub fn rpc_parse_error() -> jsonrpc.RpcError {
+    rpc_error(.ParseError)
+}
+
+/// Builds a JSON-RPC `-32600` Invalid request error with optional detail string in `data`.
+pub fn rpc_invalid_request(detail: Option<str> = .None) -> jsonrpc.RpcError {
+    match detail {
+        .None => rpc_error(.InvalidRequest),
+        .Some(text) => jsonrpc.RpcError.with_data<str>(ERR_INVALID_REQUEST, "Invalid request", text),
+    }
+}
+
+/// Builds a JSON-RPC `-32601` Method not found error with optional method name in `data`.
+pub fn rpc_method_not_found(method: Option<str> = .None) -> jsonrpc.RpcError {
+    match method {
+        .None => rpc_error(.MethodNotFound),
+        .Some(name) => jsonrpc.RpcError.with_data<str>(ERR_METHOD_NOT_FOUND, "Method not found", name),
+    }
+}
+
+/// Builds a JSON-RPC `-32602` Invalid params error with optional detail string in `data`.
+pub fn rpc_invalid_params(detail: Option<str> = .None) -> jsonrpc.RpcError {
+    match detail {
+        .None => rpc_error(.InvalidParams),
+        .Some(text) => jsonrpc.RpcError.with_data<str>(ERR_INVALID_PARAMS, "Invalid params", text),
+    }
+}
+
+/// Builds a JSON-RPC `-32603` Internal error with optional detail string in `data`.
+pub fn rpc_internal_error(detail: Option<str> = .None) -> jsonrpc.RpcError {
+    match detail {
+        .None => rpc_error(.InternalError),
+        .Some(text) => jsonrpc.RpcError.with_data<str>(ERR_INTERNAL_ERROR, "Internal error", text),
+    }
+}
+
+/// Builds an ACP `-32800` Request cancelled error.
+pub fn rpc_request_cancelled() -> jsonrpc.RpcError {
+    rpc_error(.RequestCancelled)
+}
+
+/// Builds an ACP `-32000` Authentication required error.
+pub fn rpc_auth_required() -> jsonrpc.RpcError {
+    rpc_error(.AuthRequired)
+}
+
+/// Builds an ACP `-32002` Resource not found error, carrying `data: {"uri": ...}` when `uri` is present.
+pub fn rpc_resource_not_found(uri: Option<str> = .None) -> jsonrpc.RpcError {
+    match uri {
+        .None => rpc_error(.ResourceNotFound),
+        .Some(u) => {
+            let out = std.bytes.Bytes.with_capacity(u.len() + 12u64)
+            out.push_str("{\"uri\":")
+            std.json.push_str(mut out, u)
+            out.push_byte('}')
+            jsonrpc.RpcError {
+                code: ERR_RESOURCE_NOT_FOUND,
+                message: "Resource not found",
+                data: .Some(out.into_str_lossy()),
+            }
+        }
+    }
+}
+
+/// Builds an ACP `-32002` Session not found error carrying `data: {"sessionId": ...}`.
+pub fn rpc_session_not_found(session_id: str) -> jsonrpc.RpcError {
+    let out = std.bytes.Bytes.with_capacity(session_id.len() + 20u64)
+    out.push_str("{\"sessionId\":")
+    std.json.push_str(mut out, session_id)
+    out.push_byte('}')
+    jsonrpc.RpcError {
+        code: ERR_RESOURCE_NOT_FOUND,
+        message: "Resource not found",
+        data: .Some(out.into_str_lossy()),
+    }
+}
+
+/// Builds an ACP `-32003` Quota exceeded error.
+pub fn rpc_quota_exceeded() -> jsonrpc.RpcError {
+    rpc_error(.QuotaExceeded)
+}
+
+/// Builds an ACP `-32004` Overloaded error.
+pub fn rpc_overloaded() -> jsonrpc.RpcError {
+    rpc_error(.Overloaded)
+}
+
+/// Builds an ACP `-32022` Unsupported protocol version error with `data: {"requested":...,"supported":[...]}`.
+pub fn rpc_unsupported_protocol_version(requested: u16, supported: [u16]) -> jsonrpc.RpcError {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{\"requested\":")
+    out.push_u64(requested.to_u64())
+    out.push_str(",\"supported\":[")
+    for i in 0..supported.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_u64(supported[i].to_u64())
+    }
+    out.push_str("]}")
+    jsonrpc.RpcError {
+        code: ERR_UNSUPPORTED_PROTOCOL_VERSION,
+        message: "Unsupported protocol version",
+        data: .Some(out.into_str_lossy()),
+    }
+}
+
+/// Category of a local host-side `acp.Error` raised by codecs, sessions, or transports.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidConfig
+    InvalidJson
+    InvalidMeta
+    InvalidMethod
+    InvalidState
+    CapabilityUnsupported
+    UnknownSession
+    DuplicateRequestId
+    UnknownRequestId
+    PendingLimitExceeded
+    EmbeddedNewline
+    TransportClosed
+    TransportFailed
+}
+
+/// Host-side error raised by `acp` constructors, codecs, state machines, and transports.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+/// Constructs an `Error` with `kind` and `message`.
+pub fn Error.new(kind: Error.Kind, move message: str) -> Error {
+    Error { kind, message }
+}

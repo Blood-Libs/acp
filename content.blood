@@ -1,0 +1,280 @@
+/// ACP content blocks (MCP-compatible text, image, audio, resource link, and embedded resource).
+namespace acp
+
+/// Sender or intended audience role in a conversation (`"assistant"` or `"user"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Role {
+    Assistant
+    User
+}
+
+/// Optional display and routing hints attached to a content block.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Annotations {
+    @std.Json(omit_empty: true)
+    pub audience: Option<Vec<Role>> = .None
+    @std.Json(omit_empty: true)
+    pub last_modified: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub priority: Option<f64> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates empty `Annotations`.
+pub fn Annotations.new() -> Annotations {
+    Annotations {}
+}
+
+/// Text content block (`type: "text"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TextContent {
+    @std.Json(omit_empty: true)
+    pub annotations: Option<Annotations> = .None
+    pub text: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `TextContent` block.
+pub fn TextContent.new(move text: str) -> TextContent {
+    TextContent { text }
+}
+
+/// Image content block (`type: "image"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ImageContent {
+    @std.Json(omit_empty: true)
+    pub annotations: Option<Annotations> = .None
+    pub data: str
+    pub mime_type: str
+    @std.Json(omit_empty: true)
+    pub uri: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `ImageContent` block with base64 `data` and `mime_type`.
+pub fn ImageContent.new(move data: str, move mime_type: str) -> ImageContent {
+    ImageContent { data, mime_type }
+}
+
+/// Audio content block (`type: "audio"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AudioContent {
+    @std.Json(omit_empty: true)
+    pub annotations: Option<Annotations> = .None
+    pub data: str
+    pub mime_type: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `AudioContent` block with base64 `data` and `mime_type`.
+pub fn AudioContent.new(move data: str, move mime_type: str) -> AudioContent {
+    AudioContent { data, mime_type }
+}
+
+/// Text-based embedded resource contents.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TextResourceContents {
+    @std.Json(omit_empty: true)
+    pub mime_type: Option<str> = .None
+    pub text: str
+    pub uri: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `TextResourceContents`.
+pub fn TextResourceContents.new(move text: str, move uri: str) -> TextResourceContents {
+    TextResourceContents { text, uri }
+}
+
+/// Binary (base64) embedded resource contents.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BlobResourceContents {
+    pub blob: str
+    @std.Json(omit_empty: true)
+    pub mime_type: Option<str> = .None
+    pub uri: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `BlobResourceContents`.
+pub fn BlobResourceContents.new(move blob: str, move uri: str) -> BlobResourceContents {
+    BlobResourceContents { blob, uri }
+}
+
+/// Untagged union of text or binary resource contents embedded inside `EmbeddedResource`.
+@derive(Eq, Show)
+pub enum EmbeddedResourceContents {
+    Text { contents: TextResourceContents }
+    Blob { contents: BlobResourceContents }
+}
+
+impl std.Json for EmbeddedResourceContents {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(contents) => std.Json.to_json(contents, mut out, mut at),
+            .Blob(contents) => std.Json.to_json(contents, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EmbeddedResourceContents fails { std.json.Bad } {
+        std.Json.from_json_at<EmbeddedResourceContents>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> EmbeddedResourceContents fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.EmbeddedResourceContents")?
+        let obj = bytes[start..end]
+        if object_has_field(obj, "text")? {
+            let contents = std.json.decode_bytes<TextResourceContents>(obj)?
+            return .Text(contents)
+        }
+        if object_has_field(obj, "blob")? {
+            let contents = std.json.decode_bytes<BlobResourceContents>(obj)?
+            return .Blob(contents)
+        }
+        fail std.json.Bad {
+            at: start,
+            field: .None,
+            expected: "embedded resource with `text` or `blob`",
+            found: .Other,
+        }
+    }
+    fn absent() -> EmbeddedResourceContents fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.EmbeddedResourceContents", found: .Missing }
+    }
+}
+
+/// Complete resource contents embedded directly in a message (`type: "resource"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EmbeddedResource {
+    @std.Json(omit_empty: true)
+    pub annotations: Option<Annotations> = .None
+    pub resource: EmbeddedResourceContents
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `EmbeddedResource` carrying text contents.
+pub fn EmbeddedResource.text(move text: str, move uri: str) -> EmbeddedResource {
+    EmbeddedResource { resource: .Text(TextResourceContents.new(move text, move uri)) }
+}
+
+/// Creates an `EmbeddedResource` carrying base64 blob contents.
+pub fn EmbeddedResource.blob(move blob: str, move uri: str) -> EmbeddedResource {
+    EmbeddedResource { resource: .Blob(BlobResourceContents.new(move blob, move uri)) }
+}
+
+/// Reference to a readable resource (`type: "resource_link"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceLink {
+    @std.Json(omit_empty: true)
+    pub annotations: Option<Annotations> = .None
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub mime_type: Option<str> = .None
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub size: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub title: Option<str> = .None
+    pub uri: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ResourceLink` with required `name` and `uri`.
+pub fn ResourceLink.new(move name: str, move uri: str) -> ResourceLink {
+    ResourceLink { name, uri }
+}
+
+/// Displayable ACP content block, internally tagged by `"type"` (`snake_case`).
+@derive(Eq, Show)
+pub enum ContentBlock {
+    Text { content: TextContent }
+    Image { content: ImageContent }
+    Audio { content: AudioContent }
+    ResourceLink { link: ResourceLink }
+    Resource { resource: EmbeddedResource }
+}
+
+/// Builds a `ContentBlock.Text` from a string.
+pub fn ContentBlock.text(move text: str) -> ContentBlock {
+    .Text(TextContent.new(move text))
+}
+
+/// Builds a `ContentBlock.Image` from base64 data and MIME type.
+pub fn ContentBlock.image(move data: str, move mime_type: str) -> ContentBlock {
+    .Image(ImageContent.new(move data, move mime_type))
+}
+
+/// Builds a `ContentBlock.Audio` from base64 data and MIME type.
+pub fn ContentBlock.audio(move data: str, move mime_type: str) -> ContentBlock {
+    .Audio(AudioContent.new(move data, move mime_type))
+}
+
+/// Builds a `ContentBlock.ResourceLink`.
+pub fn ContentBlock.resource_link(move name: str, move uri: str) -> ContentBlock {
+    .ResourceLink(ResourceLink.new(move name, move uri))
+}
+
+/// Builds a `ContentBlock.Resource` carrying embedded text contents.
+pub fn ContentBlock.embedded_text(move text: str, move uri: str) -> ContentBlock {
+    .Resource(EmbeddedResource.text(move text, move uri))
+}
+
+impl std.Json for ContentBlock {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(content) => put_tagged_object<TextContent>("type", "text", content, mut out, mut at),
+            .Image(content) => put_tagged_object<ImageContent>("type", "image", content, mut out, mut at),
+            .Audio(content) => put_tagged_object<AudioContent>("type", "audio", content, mut out, mut at),
+            .ResourceLink(link) => put_tagged_object<ResourceLink>("type", "resource_link", link, mut out, mut at),
+            .Resource(resource) => put_tagged_object<EmbeddedResource>("type", "resource", resource, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ContentBlock fails { std.json.Bad } {
+        std.Json.from_json_at<ContentBlock>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ContentBlock fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.ContentBlock")?
+        let obj = bytes[start..end]
+        let tag = read_object_tag(obj, "type", start)?
+        if tag == "text" {
+            return .Text(std.json.decode_bytes<TextContent>(obj)?)
+        }
+        if tag == "image" {
+            return .Image(std.json.decode_bytes<ImageContent>(obj)?)
+        }
+        if tag == "audio" {
+            return .Audio(std.json.decode_bytes<AudioContent>(obj)?)
+        }
+        if tag == "resource_link" {
+            return .ResourceLink(std.json.decode_bytes<ResourceLink>(obj)?)
+        }
+        if tag == "resource" {
+            return .Resource(std.json.decode_bytes<EmbeddedResource>(obj)?)
+        }
+        fail std.json.Bad {
+            at: start,
+            field: .Some("type"),
+            expected: "text|image|audio|resource_link|resource",
+            found: .Str,
+        }
+    }
+    fn absent() -> ContentBlock fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.ContentBlock", found: .Missing }
+    }
+}

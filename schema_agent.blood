@@ -1,0 +1,1103 @@
+/// ACP Client -> Agent schema types: initialization, capabilities, authentication,
+/// session lifecycle, modes, config options, prompts, and cancellation notifications.
+namespace acp
+
+// -----------------------------------------------------------------------------
+// Peer Implementation & Capabilities
+// -----------------------------------------------------------------------------
+
+/// Metadata describing an ACP client or agent implementation.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Implementation {
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub title: Option<str> = .None
+    pub version: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `Implementation` with `name` and `version`.
+pub fn Implementation.new(move name: str, move version: str) -> Implementation {
+    Implementation { name, version }
+}
+
+/// File system capabilities advertised by the client (`clientCapabilities.fs`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileSystemCapabilities {
+    pub read_text_file: bool = false
+    pub write_text_file: bool = false
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Authentication capabilities advertised by the client (`clientCapabilities.auth`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthCapabilities {
+    pub terminal: bool = false
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Capabilities advertised by the client during `initialize`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ClientCapabilities {
+    pub fs: FileSystemCapabilities = FileSystemCapabilities {}
+    pub terminal: bool = false
+    @std.Json(omit_empty: true)
+    pub plan: Option<PlanCapabilities> = .None
+    pub auth: AuthCapabilities = AuthCapabilities {}
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates default `ClientCapabilities` (all optional features disabled).
+pub fn ClientCapabilities.new() -> ClientCapabilities {
+    ClientCapabilities {}
+}
+
+/// Prompt content capabilities advertised by the agent (`agentCapabilities.promptCapabilities`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PromptCapabilities {
+    pub image: bool = false
+    pub audio: bool = false
+    pub embedded_context: bool = false
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// MCP transport capabilities advertised by the agent (`agentCapabilities.mcpCapabilities`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpCapabilities {
+    pub http: bool = false
+    pub sse: bool = false
+    @std.Json(omit_empty: true)
+    pub acp: Option<bool> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Marker capability object supporting optional `_meta` (`{}` on the wire).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CapabilityFlag {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Session lifecycle capabilities advertised by the agent (`agentCapabilities.sessionCapabilities`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionCapabilities {
+    @std.Json(omit_empty: true)
+    pub list: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub delete: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub additional_directories: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub system_prompt: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub options: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub title: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub resume: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub close: Option<CapabilityFlag> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Authentication capabilities advertised by the agent (`agentCapabilities.auth`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AgentAuthCapabilities {
+    @std.Json(omit_empty: true)
+    pub logout: Option<CapabilityFlag> = .None
+    @std.Json(omit_empty: true)
+    pub status: Option<CapabilityFlag> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Capabilities advertised by the agent in `InitializeResponse`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AgentCapabilities {
+    pub load_session: bool = false
+    pub prompt_capabilities: PromptCapabilities = PromptCapabilities {}
+    pub mcp_capabilities: McpCapabilities = McpCapabilities {}
+    pub session_capabilities: SessionCapabilities = SessionCapabilities {}
+    pub auth: AgentAuthCapabilities = AgentAuthCapabilities {}
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates default `AgentCapabilities`.
+pub fn AgentCapabilities.new() -> AgentCapabilities {
+    AgentCapabilities {}
+}
+
+// -----------------------------------------------------------------------------
+// Authentication
+// -----------------------------------------------------------------------------
+
+/// Agent-handled authentication method (`authenticate` RPC; untagged default on the wire).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthMethodAgent {
+    pub id: str
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Terminal-based interactive authentication method (`type: "terminal"`).
+///
+/// `env` entries are stored as `(key, value)` pairs to avoid unseeded-map HashDoS
+/// and encoded/decoded as a JSON string map object on the wire.
+@derive(Eq, Show)
+pub struct AuthMethodTerminal {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+    pub meta: Option<Meta> = .None
+}
+
+impl std.Json for AuthMethodTerminal {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"id\":")
+        std.json.put_str(mut out, mut at, x.id)
+        std.json.put(mut out, mut at, ",\"name\":")
+        std.json.put_str(mut out, mut at, x.name)
+        if x.description is .Some(desc) {
+            std.json.put(mut out, mut at, ",\"description\":")
+            std.json.put_str(mut out, mut at, desc)
+        }
+        if !x.args.is_empty() {
+            std.json.put(mut out, mut at, ",\"args\":")
+            std.Json.to_json(x.args, mut out, mut at)
+        }
+        if !x.env.is_empty() {
+            std.json.put(mut out, mut at, ",\"env\":{")
+            for i in 0..x.env.len() {
+                if i > 0u64 { std.json.put(mut out, mut at, ",") }
+                let (k, v) = x.env[i]
+                std.json.put_str(mut out, mut at, k)
+                std.json.put(mut out, mut at, ":")
+                std.json.put_str(mut out, mut at, v)
+            }
+            std.json.put(mut out, mut at, "}")
+        }
+        if x.meta is .Some(m) {
+            std.json.put(mut out, mut at, ",\"_meta\":")
+            std.Json.to_json(m, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AuthMethodTerminal fails { std.json.Bad } {
+        std.Json.from_json_at<AuthMethodTerminal>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AuthMethodTerminal fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.AuthMethodTerminal")?
+        let obj = bytes[start..end]
+        let id: Option<str> = .None
+        let name: Option<str> = .None
+        let description: Option<str> = .None
+        let args: Vec<str> = []
+        let env: Vec<(str, str)> = []
+        let meta: Option<Meta> = .None
+        let cur = std.json.Cursor.new(obj)
+        loop {
+            let step = cur.next_field()?
+            let .Some(field) = step else { break }
+            if field.key_eq("id") {
+                id = .Some(field.value.as_str()?)
+            } else if field.key_eq("name") {
+                name = .Some(field.value.as_str()?)
+            } else if field.key_eq("description") {
+                description = field.value.decode<Option<str>>()?
+            } else if field.key_eq("args") {
+                args = field.value.decode<Option<Vec<str>>>()? ?? []
+            } else if field.key_eq("env") {
+                if !(field.value.kind()? is .Null) {
+                    let ecur = field.value
+                    loop {
+                        let estep = ecur.next_field()?
+                        let .Some(ef) = estep else { break }
+                        let ek = ef.key_str()?
+                        let ev = ef.value.as_str()?
+                        env.push((ek, ev))
+                    }
+                }
+            } else if field.key_eq("_meta") {
+                meta = field.value.decode<Option<Meta>>()?
+            }
+        }
+        let .Some(got_id) = move id else {
+            fail std.json.Bad { at: start, field: .Some("id"), expected: "str", found: .Missing }
+        }
+        let .Some(got_name) = move name else {
+            fail std.json.Bad { at: start, field: .Some("name"), expected: "str", found: .Missing }
+        }
+        AuthMethodTerminal { id: got_id, name: got_name, description, args, env, meta }
+    }
+    fn absent() -> AuthMethodTerminal fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.AuthMethodTerminal", found: .Missing }
+    }
+}
+
+/// Available authentication method advertised in `InitializeResponse.auth_methods`.
+///
+/// Matches ACP v1 wire rules: `Terminal` emits `"type": "terminal"`, `Agent` omits `"type"` on encode
+/// and accepts omitted `"type"` or `"type": "agent"` on decode (refusing malformed `"type": "terminal"`).
+@derive(Eq, Show)
+pub enum AuthMethod {
+    Agent { method: AuthMethodAgent }
+    Terminal { method: AuthMethodTerminal }
+}
+
+/// Creates an agent-handled `AuthMethod`.
+pub fn AuthMethod.agent(move id: str, move name: str, move description: Option<str> = .None) -> AuthMethod {
+    .Agent(AuthMethodAgent { id, name, description })
+}
+
+/// Creates a terminal `AuthMethod`.
+pub fn AuthMethod.terminal(move id: str, move name: str, move args: Vec<str> = []) -> AuthMethod {
+    .Terminal(AuthMethodTerminal { id, name, args })
+}
+
+impl std.Json for AuthMethod {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Agent(m) => std.Json.to_json(m, mut out, mut at),
+            .Terminal(m) => put_tagged_object<AuthMethodTerminal>("type", "terminal", m, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AuthMethod fails { std.json.Bad } {
+        std.Json.from_json_at<AuthMethod>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AuthMethod fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.AuthMethod")?
+        let obj = bytes[start..end]
+        match read_object_tag_opt(obj, "type")? {
+            .None => .Agent(std.json.decode_bytes<AuthMethodAgent>(obj)?),
+            .Some(tag) => {
+                if tag == "terminal" {
+                    return .Terminal(std.json.decode_bytes<AuthMethodTerminal>(obj)?)
+                }
+                if tag == "agent" {
+                    return .Agent(std.json.decode_bytes<AuthMethodAgent>(obj)?)
+                }
+                fail std.json.Bad {
+                    at: start,
+                    field: .Some("type"),
+                    expected: "agent|terminal",
+                    found: .Str,
+                }
+            }
+        }
+    }
+    fn absent() -> AuthMethod fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.AuthMethod", found: .Missing }
+    }
+}
+
+/// Request parameters for `initialize`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InitializeRequest {
+    pub protocol_version: ProtocolVersion
+    pub client_capabilities: ClientCapabilities = ClientCapabilities {}
+    @std.Json(omit_empty: true)
+    pub client_info: Option<Implementation> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `InitializeRequest` for `protocol_version` (default `PROTOCOL_LATEST`).
+pub fn InitializeRequest.new(protocol_version: ProtocolVersion = PROTOCOL_LATEST) -> InitializeRequest {
+    InitializeRequest { protocol_version }
+}
+
+/// Response to `initialize`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InitializeResponse {
+    pub protocol_version: ProtocolVersion
+    pub agent_capabilities: AgentCapabilities = AgentCapabilities {}
+    pub auth_methods: Vec<AuthMethod> = []
+    @std.Json(omit_empty: true)
+    pub agent_info: Option<Implementation> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `InitializeResponse` for `protocol_version`.
+pub fn InitializeResponse.new(protocol_version: ProtocolVersion = PROTOCOL_LATEST) -> InitializeResponse {
+    InitializeResponse { protocol_version }
+}
+
+/// Request parameters for `authenticate`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthenticateRequest {
+    pub method_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `AuthenticateRequest`.
+pub fn AuthenticateRequest.new(move method_id: str) -> AuthenticateRequest {
+    AuthenticateRequest { method_id }
+}
+
+/// Response to `authenticate` (also decodes JSON `null` as empty response).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthenticateResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `logout`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LogoutRequest {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Response to `logout`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LogoutResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Agent authentication state (`"authenticated"`, `"unauthenticated"`, `"not_required"`, `"unknown"`, or custom).
+@derive(Eq, Show)
+pub enum AuthState {
+    Authenticated
+    Unauthenticated
+    NotRequired
+    Unknown
+    Other { value: str }
+}
+
+impl std.Json for AuthState {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire: str = match x {
+            .Authenticated => "authenticated",
+            .Unauthenticated => "unauthenticated",
+            .NotRequired => "not_required",
+            .Unknown => "unknown",
+            .Other(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AuthState fails { std.json.Bad } {
+        std.Json.from_json_at<AuthState>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AuthState fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s == "authenticated" { return .Authenticated }
+        if s == "unauthenticated" { return .Unauthenticated }
+        if s == "not_required" { return .NotRequired }
+        if s == "unknown" { return .Unknown }
+        .Other(s)
+    }
+    fn absent() -> AuthState fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.AuthState", found: .Missing }
+    }
+}
+
+/// Display-only account descriptor returned by `auth/status` and `auth/status_update`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthAccount {
+    pub label: str
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub active: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub email: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub organization: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `auth/status`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthStatusRequest {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Response to `auth/status`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthStatusResponse {
+    pub state: AuthState
+    @std.Json(omit_empty: true)
+    pub accounts: Vec<AuthAccount> = []
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Notification payload for `auth/status_update`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthStatusUpdateNotification {
+    pub state: AuthState
+    @std.Json(omit_empty: true)
+    pub accounts: Vec<AuthAccount> = []
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+// -----------------------------------------------------------------------------
+// Session Modes & Configuration Options
+// -----------------------------------------------------------------------------
+
+/// A single operational mode advertised by an agent.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionMode {
+    pub id: str
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `SessionMode`.
+pub fn SessionMode.new(move id: str, move name: str, move description: Option<str> = .None) -> SessionMode {
+    SessionMode { id, name, description }
+}
+
+/// Current and available modes for a session.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionModeState {
+    pub current_mode_id: str
+    pub available_modes: Vec<SessionMode>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `session/set_mode`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SetSessionModeRequest {
+    pub session_id: str
+    pub mode_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `SetSessionModeRequest`.
+pub fn SetSessionModeRequest.new(move session_id: str, move mode_id: str) -> SetSessionModeRequest {
+    SetSessionModeRequest { session_id, mode_id }
+}
+
+/// Response to `session/set_mode`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SetSessionModeResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Single option choice inside a `select` session configuration option.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionConfigSelectOption {
+    pub value: str
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Named group of option choices inside a `select` session configuration option.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionConfigSelectGroup {
+    pub group: str
+    pub name: str
+    pub options: Vec<SessionConfigSelectOption>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Untagged options list for `SessionConfigSelect`: flat options or option groups.
+@derive(Eq, Show)
+pub enum SessionConfigSelectOptions {
+    Ungrouped { options: Vec<SessionConfigSelectOption> }
+    Grouped { groups: Vec<SessionConfigSelectGroup> }
+}
+
+impl std.Json for SessionConfigSelectOptions {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Ungrouped(opts) => std.Json.to_json(opts, mut out, mut at),
+            .Grouped(grps) => std.Json.to_json(grps, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionConfigSelectOptions fails { std.json.Bad } {
+        std.Json.from_json_at<SessionConfigSelectOptions>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SessionConfigSelectOptions fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value_at(bytes, mut end, depth)?
+        let sub = bytes[start..end]
+        at = end
+        let ungrouped = try std.json.decode_bytes<Vec<SessionConfigSelectOption>>(sub)
+        if move ungrouped is .Ok(opts) {
+            return .Ungrouped(opts)
+        }
+        .Grouped(std.json.decode_bytes<Vec<SessionConfigSelectGroup>>(sub)?)
+    }
+    fn absent() -> SessionConfigSelectOptions fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.SessionConfigSelectOptions", found: .Missing }
+    }
+}
+
+/// Select-typed configuration option state (`type: "select"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionConfigSelect {
+    pub current_value: str
+    pub options: SessionConfigSelectOptions
+}
+
+/// Boolean-typed configuration option state (`type: "boolean"`).
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionConfigBoolean {
+    pub current_value: bool
+}
+
+/// Tagged configuration option kind (`type: "select"` or `type: "boolean"`).
+@derive(Eq, Show)
+pub enum SessionConfigKind {
+    Select { select: SessionConfigSelect }
+    Boolean { boolean: SessionConfigBoolean }
+}
+
+/// Session configuration option descriptor (flattens `kind` alongside `id`, `name`, `description`, `category`, `_meta`).
+@derive(Eq, Show)
+pub struct SessionConfigOption {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub category: Option<str> = .None
+    pub kind: SessionConfigKind
+    pub meta: Option<Meta> = .None
+}
+
+impl std.Json for SessionConfigOption {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"id\":")
+        std.json.put_str(mut out, mut at, x.id)
+        std.json.put(mut out, mut at, ",\"name\":")
+        std.json.put_str(mut out, mut at, x.name)
+        if x.description is .Some(d) {
+            std.json.put(mut out, mut at, ",\"description\":")
+            std.json.put_str(mut out, mut at, d)
+        }
+        if x.category is .Some(c) {
+            std.json.put(mut out, mut at, ",\"category\":")
+            std.json.put_str(mut out, mut at, c)
+        }
+        match x.kind {
+            .Select(sel) => {
+                std.json.put(mut out, mut at, ",\"type\":\"select\",\"currentValue\":")
+                std.json.put_str(mut out, mut at, sel.current_value)
+                std.json.put(mut out, mut at, ",\"options\":")
+                std.Json.to_json(sel.options, mut out, mut at)
+            }
+            .Boolean(b) => {
+                std.json.put(mut out, mut at, ",\"type\":\"boolean\",\"currentValue\":")
+                std.Json.to_json(b.current_value, mut out, mut at)
+            }
+        }
+        if x.meta is .Some(m) {
+            std.json.put(mut out, mut at, ",\"_meta\":")
+            std.Json.to_json(m, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionConfigOption fails { std.json.Bad } {
+        std.Json.from_json_at<SessionConfigOption>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SessionConfigOption fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.SessionConfigOption")?
+        let obj = bytes[start..end]
+        let tag = read_object_tag(obj, "type", start)?
+        let kind: SessionConfigKind = if tag == "select" {
+            .Select(std.json.decode_bytes<SessionConfigSelect>(obj)?)
+        } else if tag == "boolean" {
+            .Boolean(std.json.decode_bytes<SessionConfigBoolean>(obj)?)
+        } else {
+            fail std.json.Bad { at: start, field: .Some("type"), expected: "select|boolean", found: .Str }
+        }
+        let id: Option<str> = .None
+        let name: Option<str> = .None
+        let description: Option<str> = .None
+        let category: Option<str> = .None
+        let meta: Option<Meta> = .None
+        let cur = std.json.Cursor.new(obj)
+        loop {
+            let step = cur.next_field()?
+            let .Some(field) = step else { break }
+            if field.key_eq("id") { id = .Some(field.value.as_str()?) }
+            else if field.key_eq("name") { name = .Some(field.value.as_str()?) }
+            else if field.key_eq("description") { description = field.value.decode<Option<str>>()? }
+            else if field.key_eq("category") { category = field.value.decode<Option<str>>()? }
+            else if field.key_eq("_meta") { meta = field.value.decode<Option<Meta>>()? }
+        }
+        let .Some(got_id) = move id else {
+            fail std.json.Bad { at: start, field: .Some("id"), expected: "str", found: .Missing }
+        }
+        let .Some(got_name) = move name else {
+            fail std.json.Bad { at: start, field: .Some("name"), expected: "str", found: .Missing }
+        }
+        SessionConfigOption { id: got_id, name: got_name, description, category, kind, meta }
+    }
+    fn absent() -> SessionConfigOption fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.SessionConfigOption", found: .Missing }
+    }
+}
+
+/// Value passed to `session/set_config_option` (`Boolean` carries `"type": "boolean"`, `ValueId` is untagged).
+@derive(Eq, Show)
+pub enum SessionConfigOptionValue {
+    ValueId { value: str }
+    Boolean { value: bool }
+}
+
+/// Request parameters for `session/set_config_option`.
+@derive(Eq, Show)
+pub struct SetSessionConfigOptionRequest {
+    pub session_id: str
+    pub config_id: str
+    pub value: SessionConfigOptionValue
+    pub meta: Option<Meta> = .None
+}
+
+impl std.Json for SetSessionConfigOptionRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"sessionId\":")
+        std.json.put_str(mut out, mut at, x.session_id)
+        std.json.put(mut out, mut at, ",\"configId\":")
+        std.json.put_str(mut out, mut at, x.config_id)
+        match x.value {
+            .ValueId(v) => {
+                std.json.put(mut out, mut at, ",\"value\":")
+                std.json.put_str(mut out, mut at, v)
+            }
+            .Boolean(b) => {
+                std.json.put(mut out, mut at, ",\"type\":\"boolean\",\"value\":")
+                std.Json.to_json(b, mut out, mut at)
+            }
+        }
+        if x.meta is .Some(m) {
+            std.json.put(mut out, mut at, ",\"_meta\":")
+            std.Json.to_json(m, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SetSessionConfigOptionRequest fails { std.json.Bad } {
+        std.Json.from_json_at<SetSessionConfigOptionRequest>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SetSessionConfigOptionRequest fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.SetSessionConfigOptionRequest")?
+        let obj = bytes[start..end]
+        let tag = read_object_tag_opt(obj, "type")?
+        let session_id: Option<str> = .None
+        let config_id: Option<str> = .None
+        let val_opt: Option<SessionConfigOptionValue> = .None
+        let meta: Option<Meta> = .None
+        let is_bool = tag is .Some(t) && t == "boolean"
+        let cur = std.json.Cursor.new(obj)
+        loop {
+            let step = cur.next_field()?
+            let .Some(field) = step else { break }
+            if field.key_eq("sessionId") { session_id = .Some(field.value.as_str()?) }
+            else if field.key_eq("configId") { config_id = .Some(field.value.as_str()?) }
+            else if field.key_eq("value") {
+                if is_bool {
+                    val_opt = .Some(.Boolean(field.value.as_bool()?))
+                } else {
+                    val_opt = .Some(.ValueId(field.value.as_str()?))
+                }
+            } else if field.key_eq("_meta") {
+                meta = field.value.decode<Option<Meta>>()?
+            }
+        }
+        let .Some(sid) = move session_id else {
+            fail std.json.Bad { at: start, field: .Some("sessionId"), expected: "str", found: .Missing }
+        }
+        let .Some(cid) = move config_id else {
+            fail std.json.Bad { at: start, field: .Some("configId"), expected: "str", found: .Missing }
+        }
+        let .Some(val) = move val_opt else {
+            fail std.json.Bad { at: start, field: .Some("value"), expected: "config value", found: .Missing }
+        }
+        SetSessionConfigOptionRequest { session_id: sid, config_id: cid, value: val, meta }
+    }
+    fn absent() -> SetSessionConfigOptionRequest fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.SetSessionConfigOptionRequest", found: .Missing }
+    }
+}
+
+/// Response to `session/set_config_option`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SetSessionConfigOptionResponse {
+    pub config_options: Vec<SessionConfigOption>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+// -----------------------------------------------------------------------------
+// System Prompt
+// -----------------------------------------------------------------------------
+
+/// Mode for combining a client-provided system prompt with agent instructions.
+@derive(Eq, Show)
+pub enum SystemPromptMode {
+    Append
+    Override
+    Other { value: str }
+}
+
+impl std.Json for SystemPromptMode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire: str = match x {
+            .Append => "append",
+            .Override => "override",
+            .Other(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SystemPromptMode fails { std.json.Bad } {
+        std.Json.from_json_at<SystemPromptMode>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SystemPromptMode fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s == "append" { return .Append }
+        if s == "override" { return .Override }
+        .Other(s)
+    }
+    fn absent() -> SystemPromptMode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.SystemPromptMode", found: .Missing }
+    }
+}
+
+/// Client-provided system-level instructions supplied on session setup.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SystemPrompt {
+    pub mode: SystemPromptMode = .Append
+    pub content: Vec<ContentBlock>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `SystemPrompt` in `.Append` mode.
+pub fn SystemPrompt.new(move content: Vec<ContentBlock>) -> SystemPrompt {
+    SystemPrompt { content }
+}
+
+// -----------------------------------------------------------------------------
+// Session Lifecycle: New, Load, Resume, Close, List, Delete, SetTitle
+// -----------------------------------------------------------------------------
+
+/// Request parameters for `session/new`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewSessionRequest {
+    pub cwd: str
+    @std.Json(omit_empty: true)
+    pub additional_directories: Vec<str> = []
+    pub mcp_servers: Vec<McpServer> = []
+    @std.Json(omit_empty: true)
+    pub system_prompt: Option<SystemPrompt> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `NewSessionRequest` with required absolute working directory `cwd`.
+pub fn NewSessionRequest.new(move cwd: str) -> NewSessionRequest {
+    NewSessionRequest { cwd }
+}
+
+/// Response to `session/new`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewSessionResponse {
+    pub session_id: str
+    @std.Json(omit_empty: true)
+    pub modes: Option<SessionModeState> = .None
+    @std.Json(omit_empty: true)
+    pub config_options: Option<Vec<SessionConfigOption>> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `NewSessionResponse` with `session_id`.
+pub fn NewSessionResponse.new(move session_id: str) -> NewSessionResponse {
+    NewSessionResponse { session_id }
+}
+
+/// Request parameters for `session/load`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LoadSessionRequest {
+    pub mcp_servers: Vec<McpServer> = []
+    pub cwd: str
+    @std.Json(omit_empty: true)
+    pub additional_directories: Vec<str> = []
+    pub session_id: str
+    @std.Json(omit_empty: true)
+    pub system_prompt: Option<SystemPrompt> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `LoadSessionRequest`.
+pub fn LoadSessionRequest.new(move session_id: str, move cwd: str) -> LoadSessionRequest {
+    LoadSessionRequest { session_id, cwd }
+}
+
+/// Response to `session/load`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LoadSessionResponse {
+    @std.Json(omit_empty: true)
+    pub modes: Option<SessionModeState> = .None
+    @std.Json(omit_empty: true)
+    pub config_options: Option<Vec<SessionConfigOption>> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `session/resume`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResumeSessionRequest {
+    pub session_id: str
+    pub cwd: str
+    @std.Json(omit_empty: true)
+    pub additional_directories: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub mcp_servers: Vec<McpServer> = []
+    @std.Json(omit_empty: true)
+    pub system_prompt: Option<SystemPrompt> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Response to `session/resume`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResumeSessionResponse {
+    @std.Json(omit_empty: true)
+    pub modes: Option<SessionModeState> = .None
+    @std.Json(omit_empty: true)
+    pub config_options: Option<Vec<SessionConfigOption>> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `session/close`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CloseSessionRequest {
+    pub session_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Response to `session/close`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CloseSessionResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Metadata summary for a session returned by `session/list`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionInfo {
+    pub session_id: str
+    pub cwd: str
+    @std.Json(omit_empty: true)
+    pub additional_directories: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub title: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub updated_at: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `session/list`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ListSessionsRequest {
+    @std.Json(omit_empty: true)
+    pub cwd: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub cursor: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Response to `session/list`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ListSessionsResponse {
+    pub sessions: Vec<SessionInfo>
+    @std.Json(omit_empty: true)
+    pub next_cursor: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `session/delete`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DeleteSessionRequest {
+    pub session_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Response to `session/delete`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DeleteSessionResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Request parameters for `session/set_title`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SetSessionTitleRequest {
+    pub session_id: str
+    @std.Json(omit_empty: true)
+    pub title: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Response to `session/set_title`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SetSessionTitleResponse {
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+// -----------------------------------------------------------------------------
+// Prompt Turn & Cancellation
+// -----------------------------------------------------------------------------
+
+/// Reason an agent stopped processing a `session/prompt` turn (`snake_case` on the wire).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum StopReason {
+    EndTurn
+    MaxTokens
+    MaxTurnRequests
+    Refusal
+    Cancelled
+}
+
+/// Request parameters for `session/prompt`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PromptRequest {
+    pub session_id: str
+    pub prompt: Vec<ContentBlock>
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `PromptRequest` with `session_id` and `prompt` content blocks.
+pub fn PromptRequest.new(move session_id: str, move prompt: Vec<ContentBlock>) -> PromptRequest {
+    PromptRequest { session_id, prompt }
+}
+
+/// Creates a single-text `PromptRequest`.
+pub fn PromptRequest.text(move session_id: str, move text: str) -> PromptRequest {
+    PromptRequest { session_id, prompt: [ContentBlock.text(move text)] }
+}
+
+/// Response to `session/prompt`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PromptResponse {
+    pub stop_reason: StopReason
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `PromptResponse` with `stop_reason`.
+pub fn PromptResponse.new(stop_reason: StopReason) -> PromptResponse {
+    PromptResponse { stop_reason }
+}
+
+/// Notification parameters for `session/cancel` (client -> agent).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CancelNotification {
+    pub session_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `CancelNotification` for `session_id`.
+pub fn CancelNotification.new(move session_id: str) -> CancelNotification {
+    CancelNotification { session_id }
+}
+
+/// Protocol-level notification parameters for `$/cancel_request` (bidirectional).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CancelRequestNotification {
+    pub request_id: jsonrpc.Id
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `CancelRequestNotification` targeting `request_id`.
+pub fn CancelRequestNotification.new(move request_id: jsonrpc.Id) -> CancelRequestNotification {
+    CancelRequestNotification { request_id }
+}

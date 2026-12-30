@@ -1,0 +1,1112 @@
+/// Pure, sans-I/O ACP Agent state machine (`AgentSession`).
+///
+/// Validates handshake order (`initialize` first), negotiates protocol version and capabilities,
+/// tracks active sessions and prompt turns, enforces single active prompt per session, supports
+/// bidirectional agent -> client callbacks (`session/request_permission`, `fs/*`, `terminal/*`)
+/// during active prompt turns, and handles clean cancellation (`session/cancel` and `$/cancel_request`).
+namespace acp
+
+/// Lifecycle phase of an `AgentSession`.
+@derive(Eq, Show)
+pub enum AgentPhase {
+    Uninitialized
+    Initializing {
+        call: CallId
+        client_version: ProtocolVersion
+        client_capabilities: ClientCapabilities
+        client_info: Option<Implementation>
+    }
+    Ready {
+        protocol_version: ProtocolVersion
+        client_capabilities: ClientCapabilities
+        client_info: Option<Implementation>
+        agent_capabilities: AgentCapabilities
+    }
+}
+
+/// Configuration for `AgentSession`.
+pub struct AgentSession.Config {
+    pub agent_info: Implementation
+    pub capabilities: AgentCapabilities = AgentCapabilities {}
+    pub auth_methods: Vec<AuthMethod> = []
+    pub supported_versions: Vec<ProtocolVersion> = [PROTOCOL_V1]
+    pub require_auth: bool = false
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    pub max_in_flight: u64 = DEFAULT_MAX_IN_FLIGHT
+}
+
+/// Creates a default `AgentSession.Config` with `name` and `version`.
+pub fn AgentSession.Config.new(move name: str, move version: str) -> AgentSession.Config {
+    AgentSession.Config {
+        agent_info: Implementation.new(move name, move version),
+    }
+}
+
+/// Application-level events yielded by `AgentSession.feed`.
+@derive(Eq, Show)
+pub enum AgentEvent {
+    Initialize {
+        call: CallId
+        request: InitializeRequest
+        negotiated_version: ProtocolVersion
+    }
+    Authenticate { call: CallId, request: AuthenticateRequest }
+    Logout { call: CallId, request: LogoutRequest }
+    AuthStatus { call: CallId, request: AuthStatusRequest }
+    NewSession { call: CallId, request: NewSessionRequest }
+    LoadSession { call: CallId, request: LoadSessionRequest }
+    ResumeSession { call: CallId, request: ResumeSessionRequest }
+    CloseSession { call: CallId, request: CloseSessionRequest }
+    ListSessions { call: CallId, request: ListSessionsRequest }
+    DeleteSession { call: CallId, request: DeleteSessionRequest }
+    SetSessionMode { call: CallId, request: SetSessionModeRequest }
+    SetSessionConfigOption { call: CallId, request: SetSessionConfigOptionRequest }
+    SetSessionTitle { call: CallId, request: SetSessionTitleRequest }
+    Prompt { call: CallId, request: PromptRequest }
+    ExtRequest { call: CallId, request: ExtRequest }
+    SessionCancelled {
+        session_id: str
+        active_prompt: Option<CallId>
+        notification: CancelNotification
+    }
+    RequestCancelled { call: Option<CallId>, request_id: jsonrpc.Id }
+    ExtNotification { notification: ExtNotification }
+    ClientResponse { call: CallId, response: ClientResponse }
+    ResponseError { call: CallId, method: str, error: jsonrpc.RpcError }
+    ProtocolError { error: Error }
+}
+
+priv struct AgentSessionRecord {
+    priv session_id: str
+    priv cwd: str
+    priv current_mode_id: Option<str>
+    priv active_prompt: Option<CallId>
+    priv cancel_requested: bool
+}
+
+priv struct PendingSessionSetup {
+    priv call: CallId
+    priv session_id: Option<str>
+    priv cwd: str
+}
+
+priv struct PendingModeChange {
+    priv call: CallId
+    priv session_id: str
+    priv mode_id: str
+}
+
+/// Pure, sans-I/O ACP Agent protocol state machine.
+pub struct AgentSession {
+    priv config: AgentSession.Config
+    priv phase: AgentPhase
+    priv authenticated: bool
+    priv correlator: RequestCorrelator
+    priv sessions: Vec<AgentSessionRecord>
+    priv pending_setups: Vec<PendingSessionSetup>
+    priv pending_modes: Vec<PendingModeChange>
+    priv outbound: Vec<Outbound>
+}
+
+/// Validates `config` and constructs an `AgentSession` in `AgentPhase.Uninitialized`.
+pub fn AgentSession.new(move config: AgentSession.Config) -> AgentSession fails { Error } {
+    if config.agent_info.name.is_empty() {
+        fail Error { kind: .InvalidConfig, message: "agent_info.name must not be empty" }
+    }
+    if config.agent_info.version.is_empty() {
+        fail Error { kind: .InvalidConfig, message: "agent_info.version must not be empty" }
+    }
+    if config.supported_versions.is_empty() {
+        fail Error { kind: .InvalidConfig, message: "supported_versions must not be empty" }
+    }
+    if config.max_message_bytes == 0u64 || config.max_message_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES {
+        fail Error { kind: .InvalidConfig, message: "invalid max_message_bytes" }
+    }
+    if config.max_in_flight == 0u64 {
+        fail Error { kind: .InvalidConfig, message: "max_in_flight must be greater than 0" }
+    }
+    let max_in_flight = config.max_in_flight
+    let authenticated = !config.require_auth
+    AgentSession {
+        config,
+        phase: .Uninitialized,
+        authenticated,
+        correlator: correlator_new(max_in_flight),
+        sessions: [],
+        pending_setups: [],
+        pending_modes: [],
+        outbound: [],
+    }
+}
+
+/// Returns the maximum accepted inbound JSON-RPC message length in bytes.
+pub fn AgentSession.max_message_bytes(s: AgentSession) -> u64 {
+    s.config.max_message_bytes
+}
+
+/// Borrows the current lifecycle phase of `s`.
+pub fn AgentSession.phase(s: AgentSession) -> view AgentPhase from { s } {
+    s.phase
+}
+
+/// Reports whether `s` has completed `initialize`.
+pub fn AgentSession.is_ready(s: AgentSession) -> bool {
+    s.phase is .Ready { .. }
+}
+
+/// Reports whether `s` is authenticated (always `true` when `require_auth` is `false`).
+pub fn AgentSession.is_authenticated(s: AgentSession) -> bool {
+    s.authenticated
+}
+
+/// Returns the number of active sessions tracked by `s`.
+pub fn AgentSession.active_session_count(s: AgentSession) -> u64 {
+    s.sessions.len()
+}
+
+/// Reports whether `session_id` is an active session on `s`.
+pub fn AgentSession.has_session(s: AgentSession, session_id: str) -> bool {
+    agent_find_session(s, session_id) is .Some(_)
+}
+
+/// Reports whether `session_id` currently has an in-flight `session/prompt` turn.
+pub fn AgentSession.has_active_prompt(s: AgentSession, session_id: str) -> bool {
+    if agent_find_session(s, session_id) is .Some(idx) {
+        return s.sessions[idx].active_prompt is .Some(_)
+    }
+    false
+}
+
+/// Reports whether `session/cancel` was received for `session_id`'s current prompt turn.
+pub fn AgentSession.is_session_cancelled(s: AgentSession, session_id: str) -> bool {
+    if agent_find_session(s, session_id) is .Some(idx) {
+        return s.sessions[idx].cancel_requested
+    }
+    false
+}
+
+/// Reports whether `$/cancel_request` was received for inbound request `call`.
+pub fn AgentSession.is_call_cancelled(s: AgentSession, call: CallId) -> bool {
+    correlator_is_inbound_cancelled(s.correlator, call)
+}
+
+/// Returns the number of in-flight inbound client requests awaiting an agent reply.
+pub fn AgentSession.inbound_in_flight(s: AgentSession) -> u64 {
+    s.correlator.inbound.len()
+}
+
+/// Returns the number of in-flight outbound agent -> client requests awaiting a client reply.
+pub fn AgentSession.outbound_in_flight(s: AgentSession) -> u64 {
+    s.correlator.outbound.len()
+}
+
+/// Reports whether `s` has queued outbound frames waiting to be drained.
+pub fn AgentSession.has_outbound(s: AgentSession) -> bool {
+    !s.outbound.is_empty()
+}
+
+/// Drains and returns all queued outbound frames in FIFO order.
+pub fn AgentSession.take_outbound(mut s: AgentSession) -> Vec<Outbound> {
+    std.mem.replace<Vec<Outbound>>(mut s.outbound, [])
+}
+
+/// Queues a `-32600` error reply for a frame rejected as oversized by the transport.
+pub fn AgentSession.reject_oversized(mut s: AgentSession) {
+    agent_push_immediate_error(
+        mut s,
+        jsonrpc.Id.null(),
+        rpc_invalid_request(.Some("message exceeds max_message_bytes")),
+    )
+}
+
+/// Feeds one complete inbound JSON-RPC 2.0 frame (without `\n`) into `s`.
+pub fn AgentSession.feed(mut s: AgentSession, message: [u8]) -> Option<AgentEvent> {
+    if message.len() > s.config.max_message_bytes {
+        s.reject_oversized()
+        return .None
+    }
+    let opts = jsonrpc.Options {
+        max_payload_bytes: s.config.max_message_bytes,
+        max_batch_len: 0u64,
+    }
+    let parsed = try jsonrpc.parse_message_bytes_with(message, opts)
+    match move parsed {
+        .Err(err) => {
+            let rpc_err = match err.kind {
+                .ParseError => rpc_parse_error(),
+                .PayloadTooLarge => rpc_invalid_request(.Some("payload exceeds maximum size")),
+                .BatchEmpty | .BatchTooLarge => rpc_invalid_request(.Some("batch requests are not supported")),
+                _ => rpc_invalid_request(.Some(err.message)),
+            }
+            agent_push_immediate_error(mut s, jsonrpc.Id.null(), move rpc_err)
+            .None
+        }
+        .Ok(msg) => match move msg {
+            .Request(req) => agent_handle_request(mut s, move req),
+            .Notification(note) => agent_handle_notification(mut s, move note),
+            .Response(resp) => agent_handle_response(mut s, move resp),
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Agent Replies to Client Requests
+// -----------------------------------------------------------------------------
+
+/// Replies to `initialize` using this agent's configured `agent_info`, `capabilities`, and `auth_methods`.
+pub fn AgentSession.reply_initialize_default(mut s: AgentSession, call: CallId) -> ReplyStatus {
+    let negotiated = match s.phase {
+        .Initializing { client_version, .. } => agent_negotiate_version(s.config.supported_versions, client_version),
+        _ => return .Unknown,
+    }
+    let resp = InitializeResponse {
+        protocol_version: negotiated,
+        agent_capabilities: s.config.capabilities.clone(),
+        auth_methods: s.config.auth_methods.clone(),
+        agent_info: .Some(s.config.agent_info.clone()),
+        meta: .None,
+    }
+    s.reply_initialize(call, move resp)
+}
+
+/// Replies to an `initialize` request and transitions `AgentSession` into `AgentPhase.Ready`.
+pub fn AgentSession.reply_initialize(
+    mut s: AgentSession,
+    call: CallId,
+    move response: InitializeResponse,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_INITIALIZE) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    let prev_phase = std.mem.replace<AgentPhase>(mut s.phase, .Uninitialized)
+    match move prev_phase {
+        .Initializing { client_capabilities, client_info, .. } => {
+            s.phase = .Ready {
+                protocol_version: response.protocol_version,
+                client_capabilities,
+                client_info,
+                agent_capabilities: response.agent_capabilities.clone(),
+            }
+        }
+        other => {
+            s.phase = other
+        }
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .Initialize(response))
+    .Queued
+}
+
+/// Replies to an `authenticate` request and marks the session authenticated.
+pub fn AgentSession.reply_authenticate(
+    mut s: AgentSession,
+    call: CallId,
+    move response: AuthenticateResponse = AuthenticateResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_AUTHENTICATE) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    s.authenticated = true
+    agent_queue_response(mut s, call, pending.rpc_id, .Authenticate(response))
+    .Queued
+}
+
+/// Replies to a `logout` request.
+pub fn AgentSession.reply_logout(
+    mut s: AgentSession,
+    call: CallId,
+    move response: LogoutResponse = LogoutResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_LOGOUT) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if s.config.require_auth {
+        s.authenticated = false
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .Logout(response))
+    .Queued
+}
+
+/// Replies to an `auth/status` request.
+pub fn AgentSession.reply_auth_status(
+    mut s: AgentSession,
+    call: CallId,
+    move response: AuthStatusResponse,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_AUTH_STATUS) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .AuthStatus(response))
+    .Queued
+}
+
+/// Replies to a `session/new` request and registers the new session ID.
+pub fn AgentSession.reply_new_session(
+    mut s: AgentSession,
+    call: CallId,
+    move response: NewSessionResponse,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_NEW) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    let cwd = match agent_take_pending_setup(mut s, call) {
+        .Some(setup) => setup.cwd,
+        .None => "",
+    }
+    let mode_id: Option<str> = match response.modes {
+        .Some(m) => .Some(m.current_mode_id.clone()),
+        .None => .None,
+    }
+    agent_upsert_session(mut s, response.session_id.clone(), move cwd, move mode_id)
+    agent_queue_response(mut s, call, pending.rpc_id, .NewSession(response))
+    .Queued
+}
+
+/// Replies to a `session/load` request and registers the loaded session ID.
+pub fn AgentSession.reply_load_session(
+    mut s: AgentSession,
+    call: CallId,
+    move response: LoadSessionResponse = LoadSessionResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_LOAD) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if agent_take_pending_setup(mut s, call) is .Some(setup) {
+        if setup.session_id is .Some(sid) {
+            let mode_id: Option<str> = match response.modes {
+                .Some(m) => .Some(m.current_mode_id.clone()),
+                .None => .None,
+            }
+            agent_upsert_session(mut s, sid, setup.cwd, move mode_id)
+        }
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .LoadSession(response))
+    .Queued
+}
+
+/// Replies to a `session/resume` request and registers the resumed session ID.
+pub fn AgentSession.reply_resume_session(
+    mut s: AgentSession,
+    call: CallId,
+    move response: ResumeSessionResponse = ResumeSessionResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_RESUME) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if agent_take_pending_setup(mut s, call) is .Some(setup) {
+        if setup.session_id is .Some(sid) {
+            let mode_id: Option<str> = match response.modes {
+                .Some(m) => .Some(m.current_mode_id.clone()),
+                .None => .None,
+            }
+            agent_upsert_session(mut s, sid, setup.cwd, move mode_id)
+        }
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .ResumeSession(response))
+    .Queued
+}
+
+/// Replies to a `session/close` request and removes the session from active sessions.
+pub fn AgentSession.reply_close_session(
+    mut s: AgentSession,
+    call: CallId,
+    move response: CloseSessionResponse = CloseSessionResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_CLOSE) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if pending.session_id is .Some(sid) {
+        agent_remove_session(mut s, sid)
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .CloseSession(response))
+    .Queued
+}
+
+/// Replies to a `session/list` request.
+pub fn AgentSession.reply_list_sessions(
+    mut s: AgentSession,
+    call: CallId,
+    move response: ListSessionsResponse,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_LIST) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .ListSessions(response))
+    .Queued
+}
+
+/// Replies to a `session/delete` request.
+pub fn AgentSession.reply_delete_session(
+    mut s: AgentSession,
+    call: CallId,
+    move response: DeleteSessionResponse = DeleteSessionResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_DELETE) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if pending.session_id is .Some(sid) {
+        agent_remove_session(mut s, sid)
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .DeleteSession(response))
+    .Queued
+}
+
+/// Replies to a `session/set_mode` request and updates the tracked mode for that session.
+pub fn AgentSession.reply_set_session_mode(
+    mut s: AgentSession,
+    call: CallId,
+    move response: SetSessionModeResponse = SetSessionModeResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_SET_MODE) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if agent_take_pending_mode(mut s, call) is .Some(mc) {
+        if agent_find_session(s, mc.session_id) is .Some(idx) {
+            s.sessions[idx].current_mode_id = .Some(mc.mode_id)
+        }
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .SetSessionMode(response))
+    .Queued
+}
+
+/// Replies to a `session/set_config_option` request.
+pub fn AgentSession.reply_set_session_config_option(
+    mut s: AgentSession,
+    call: CallId,
+    move response: SetSessionConfigOptionResponse,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(
+        mut s.correlator,
+        call,
+        METHOD_SESSION_SET_CONFIG_OPTION,
+    ) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .SetSessionConfigOption(response))
+    .Queued
+}
+
+/// Replies to a `session/set_title` request.
+pub fn AgentSession.reply_set_session_title(
+    mut s: AgentSession,
+    call: CallId,
+    move response: SetSessionTitleResponse = SetSessionTitleResponse {},
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_SET_TITLE) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .SetSessionTitle(response))
+    .Queued
+}
+
+/// Replies to an active `session/prompt` request, completing the prompt turn for that session.
+pub fn AgentSession.reply_prompt(
+    mut s: AgentSession,
+    call: CallId,
+    move response: PromptResponse,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_for_method(mut s.correlator, call, METHOD_SESSION_PROMPT) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if pending.session_id is .Some(sid) {
+        if agent_find_session(s, sid) is .Some(idx) {
+            s.sessions[idx].active_prompt = .None
+            s.sessions[idx].cancel_requested = false
+        }
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .Prompt(response))
+    .Queued
+}
+
+/// Replies to a custom `_`-prefixed extension request.
+pub fn AgentSession.reply_ext(
+    mut s: AgentSession,
+    call: CallId,
+    move response: ExtResponse,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_by_call(mut s.correlator, call) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    agent_queue_response(mut s, call, pending.rpc_id, .Ext(response))
+    .Queued
+}
+
+/// Replies to any pending client request with a JSON-RPC `RpcError`.
+///
+/// If the rejected call was the first `initialize`, `AgentSession` returns to `Uninitialized`
+/// so the client may retry. If it was an active `session/prompt`, the prompt slot is cleared.
+pub fn AgentSession.reply_error(
+    mut s: AgentSession,
+    call: CallId,
+    move error: jsonrpc.RpcError,
+) -> ReplyStatus {
+    let pending = match correlator_take_inbound_by_call(mut s.correlator, call) {
+        .Found(p) => p,
+        .Cancelled => return .Cancelled,
+        .Unknown => return .Unknown,
+    }
+    if pending.method == METHOD_INITIALIZE {
+        if s.phase is .Initializing { call: init_call, .. } && init_call == call {
+            s.phase = .Uninitialized
+        }
+    }
+    let _ = agent_take_pending_setup(mut s, call)
+    let _ = agent_take_pending_mode(mut s, call)
+    if pending.method == METHOD_SESSION_PROMPT {
+        if pending.session_id is .Some(sid) {
+            if agent_find_session(s, sid) is .Some(idx) {
+                s.sessions[idx].active_prompt = .None
+                s.sessions[idx].cancel_requested = false
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(pending.rpc_id, error, mut out)
+    s.outbound.push(Outbound { kind: .Reply(call), bytes: out })
+    .Queued
+}
+
+// -----------------------------------------------------------------------------
+// Agent Outbound Notifications & Agent -> Client Callbacks
+// -----------------------------------------------------------------------------
+
+/// Queues a `session/update` notification for an active session.
+pub fn AgentSession.notify_session_update(
+    mut s: AgentSession,
+    move notification: SessionNotification,
+) fails { Error } {
+    agent_require_ready(s)?
+    let out = std.bytes.Bytes.new()
+    encode_agent_notification_into(.SessionUpdate(notification), mut out)?
+    s.outbound.push(Outbound { kind: .Notification, bytes: out })
+}
+
+/// Queues an `auth/status_update` notification.
+pub fn AgentSession.notify_auth_status(
+    mut s: AgentSession,
+    move notification: AuthStatusUpdateNotification,
+) fails { Error } {
+    agent_require_ready(s)?
+    let out = std.bytes.Bytes.new()
+    encode_agent_notification_into(.AuthStatusUpdate(notification), mut out)?
+    s.outbound.push(Outbound { kind: .Notification, bytes: out })
+}
+
+/// Queues a custom `_`-prefixed extension notification to the client.
+pub fn AgentSession.notify_ext(
+    mut s: AgentSession,
+    move notification: ExtNotification,
+) fails { Error } {
+    agent_require_ready(s)?
+    let out = std.bytes.Bytes.new()
+    encode_agent_notification_into(.Ext(notification), mut out)?
+    s.outbound.push(Outbound { kind: .Notification, bytes: out })
+}
+
+/// Sends a `session/request_permission` request to the client (allowed during an active prompt turn).
+pub fn AgentSession.request_permission(
+    mut s: AgentSession,
+    move request: RequestPermissionRequest,
+) -> CallId fails { Error } {
+    agent_require_ready(s)?
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .RequestPermission(request), .Some(sid))?
+}
+
+/// Sends a `fs/read_text_file` request to the client (requires `clientCapabilities.fs.readTextFile`).
+pub fn AgentSession.read_text_file(
+    mut s: AgentSession,
+    move request: ReadTextFileRequest,
+) -> CallId fails { Error } {
+    let caps = agent_client_caps(s)?
+    if !caps.fs.read_text_file {
+        fail Error { kind: .CapabilityUnsupported, message: "client does not advertise fs.readTextFile" }
+    }
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .ReadTextFile(request), .Some(sid))?
+}
+
+/// Sends a `fs/write_text_file` request to the client (requires `clientCapabilities.fs.writeTextFile`).
+pub fn AgentSession.write_text_file(
+    mut s: AgentSession,
+    move request: WriteTextFileRequest,
+) -> CallId fails { Error } {
+    let caps = agent_client_caps(s)?
+    if !caps.fs.write_text_file {
+        fail Error { kind: .CapabilityUnsupported, message: "client does not advertise fs.writeTextFile" }
+    }
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .WriteTextFile(request), .Some(sid))?
+}
+
+/// Sends a `terminal/create` request to the client (requires `clientCapabilities.terminal`).
+pub fn AgentSession.create_terminal(
+    mut s: AgentSession,
+    move request: CreateTerminalRequest,
+) -> CallId fails { Error } {
+    let caps = agent_client_caps(s)?
+    if !caps.terminal {
+        fail Error { kind: .CapabilityUnsupported, message: "client does not advertise terminal capability" }
+    }
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .CreateTerminal(request), .Some(sid))?
+}
+
+/// Sends a `terminal/output` request to the client (requires `clientCapabilities.terminal`).
+pub fn AgentSession.terminal_output(
+    mut s: AgentSession,
+    move request: TerminalOutputRequest,
+) -> CallId fails { Error } {
+    let caps = agent_client_caps(s)?
+    if !caps.terminal {
+        fail Error { kind: .CapabilityUnsupported, message: "client does not advertise terminal capability" }
+    }
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .TerminalOutput(request), .Some(sid))?
+}
+
+/// Sends a `terminal/wait_for_exit` request to the client (requires `clientCapabilities.terminal`).
+pub fn AgentSession.wait_for_terminal_exit(
+    mut s: AgentSession,
+    move request: WaitForTerminalExitRequest,
+) -> CallId fails { Error } {
+    let caps = agent_client_caps(s)?
+    if !caps.terminal {
+        fail Error { kind: .CapabilityUnsupported, message: "client does not advertise terminal capability" }
+    }
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .WaitForTerminalExit(request), .Some(sid))?
+}
+
+/// Sends a `terminal/kill` request to the client (requires `clientCapabilities.terminal`).
+pub fn AgentSession.kill_terminal(
+    mut s: AgentSession,
+    move request: KillTerminalRequest,
+) -> CallId fails { Error } {
+    let caps = agent_client_caps(s)?
+    if !caps.terminal {
+        fail Error { kind: .CapabilityUnsupported, message: "client does not advertise terminal capability" }
+    }
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .KillTerminal(request), .Some(sid))?
+}
+
+/// Sends a `terminal/release` request to the client (requires `clientCapabilities.terminal`).
+pub fn AgentSession.release_terminal(
+    mut s: AgentSession,
+    move request: ReleaseTerminalRequest,
+) -> CallId fails { Error } {
+    let caps = agent_client_caps(s)?
+    if !caps.terminal {
+        fail Error { kind: .CapabilityUnsupported, message: "client does not advertise terminal capability" }
+    }
+    let sid = request.session_id.clone()
+    agent_send_request(mut s, .ReleaseTerminal(request), .Some(sid))?
+}
+
+/// Sends a custom `_`-prefixed extension request to the client.
+pub fn AgentSession.ext_request(
+    mut s: AgentSession,
+    move request: ExtRequest,
+) -> CallId fails { Error } {
+    agent_require_ready(s)?
+    agent_send_request(mut s, .Ext(request), .None)?
+}
+
+/// Sends a `$/cancel_request` notification for an in-flight outbound Agent -> Client request.
+pub fn AgentSession.cancel_request(mut s: AgentSession, call: CallId) -> bool fails { Error } {
+    let .Some(rpc_id) = correlator_mark_outbound_cancel(mut s.correlator, call) else {
+        return false
+    }
+    let out = std.bytes.Bytes.new()
+    encode_agent_notification_into(.CancelRequest(CancelRequestNotification.new(move rpc_id)), mut out)?
+    s.outbound.push(Outbound { kind: .Notification, bytes: out })
+    true
+}
+
+// -----------------------------------------------------------------------------
+// Internal Agent Helpers
+// -----------------------------------------------------------------------------
+
+priv fn agent_require_ready(s: AgentSession) fails { Error } {
+    if !(s.phase is .Ready { .. }) {
+        fail Error { kind: .InvalidState, message: "agent session is not initialized" }
+    }
+}
+
+priv fn agent_client_caps(s: AgentSession) -> ClientCapabilities fails { Error } {
+    match s.phase {
+        .Ready { client_capabilities, .. } => client_capabilities.clone(),
+        _ => fail Error { kind: .InvalidState, message: "agent session is not initialized" },
+    }
+}
+
+priv fn agent_negotiate_version(supported: [ProtocolVersion], requested: ProtocolVersion) -> ProtocolVersion {
+    for i in 0..supported.len() {
+        if supported[i] == requested {
+            return requested
+        }
+    }
+    let best = supported[0]
+    for i in 1..supported.len() {
+        if supported[i].value > best.value {
+            best = supported[i]
+        }
+    }
+    best
+}
+
+priv fn agent_push_immediate_error(
+    mut s: AgentSession,
+    move id: jsonrpc.Id,
+    move error: jsonrpc.RpcError,
+) {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    s.outbound.push(Outbound { kind: .ImmediateError, bytes: out })
+}
+
+priv fn agent_queue_response(
+    mut s: AgentSession,
+    call: CallId,
+    move rpc_id: jsonrpc.Id,
+    move resp: AgentResponse,
+) {
+    let out = std.bytes.Bytes.new()
+    let encoded = try encode_agent_response_into(rpc_id, resp, mut out)
+    if encoded is .Err(err) {
+        out.clear()
+        jsonrpc.encode_error_into(rpc_id, rpc_internal_error(.Some(err.message)), mut out)
+    }
+    s.outbound.push(Outbound { kind: .Reply(call), bytes: out })
+}
+
+priv fn agent_send_request(
+    mut s: AgentSession,
+    move req: AgentRequest,
+    move session_id: Option<str>,
+) -> CallId fails { Error } {
+    let rpc_id = correlator_alloc_rpc_id(mut s.correlator)
+    let method = req.method()
+    let out = std.bytes.Bytes.new()
+    encode_agent_request_into(rpc_id, req, mut out)?
+    let call = correlator_register_outbound(mut s.correlator, move rpc_id, move method, move session_id)?
+    s.outbound.push(Outbound { kind: .Request(call), bytes: out })
+    call
+}
+
+priv fn agent_handle_request(mut s: AgentSession, move req: jsonrpc.Request) -> Option<AgentEvent> {
+    let rpc_id = req.id.clone()
+    let method = req.method.clone()
+    if !(s.phase is .Ready { .. }) && method != METHOD_INITIALIZE {
+        agent_push_immediate_error(
+            mut s,
+            move rpc_id,
+            rpc_invalid_request(.Some("first ACP request must be `initialize`")),
+        )
+        return .None
+    }
+    if s.phase is .Initializing { .. } && method == METHOD_INITIALIZE {
+        agent_push_immediate_error(
+            mut s,
+            move rpc_id,
+            rpc_invalid_request(.Some("initialize already in progress")),
+        )
+        return .None
+    }
+    let decoded = match try decode_client_request(req) {
+        .Ok(d) => d,
+        .Err(rpc_err) => {
+            agent_push_immediate_error(mut s, move rpc_id, move rpc_err)
+            return .None
+        }
+    }
+    if s.config.require_auth && !s.authenticated {
+        let allowed = decoded is .Initialize(_) | .Authenticate(_) | .AuthStatus(_)
+        if !allowed {
+            agent_push_immediate_error(mut s, move rpc_id, rpc_auth_required())
+            return .None
+        }
+    }
+    // Enforce declared agent capabilities for optional methods.
+    if decoded is .LoadSession(_) && !s.config.capabilities.load_session {
+        agent_push_immediate_error(mut s, move rpc_id, rpc_method_not_found(.Some(METHOD_SESSION_LOAD)))
+        return .None
+    }
+    if decoded is .ResumeSession(_) && s.config.capabilities.session_capabilities.resume is .None {
+        agent_push_immediate_error(mut s, move rpc_id, rpc_method_not_found(.Some(METHOD_SESSION_RESUME)))
+        return .None
+    }
+    if decoded is .CloseSession(_) && s.config.capabilities.session_capabilities.close is .None {
+        agent_push_immediate_error(mut s, move rpc_id, rpc_method_not_found(.Some(METHOD_SESSION_CLOSE)))
+        return .None
+    }
+    if decoded is .ListSessions(_) && s.config.capabilities.session_capabilities.list is .None {
+        agent_push_immediate_error(mut s, move rpc_id, rpc_method_not_found(.Some(METHOD_SESSION_LIST)))
+        return .None
+    }
+    if decoded is .DeleteSession(_) && s.config.capabilities.session_capabilities.delete is .None {
+        agent_push_immediate_error(mut s, move rpc_id, rpc_method_not_found(.Some(METHOD_SESSION_DELETE)))
+        return .None
+    }
+    // Validate session existence & single-prompt-per-session invariant.
+    let session_id: Option<str> = match decoded {
+        .Prompt(r) => {
+            let .Some(idx) = agent_find_session(s, r.session_id) else {
+                agent_push_immediate_error(mut s, move rpc_id, rpc_session_not_found(r.session_id))
+                return .None
+            }
+            if s.sessions[idx].active_prompt is .Some(_) {
+                agent_push_immediate_error(
+                    mut s,
+                    move rpc_id,
+                    rpc_invalid_request(.Some("session already has an active prompt turn")),
+                )
+                return .None
+            }
+            .Some(r.session_id.clone())
+        }
+        .SetSessionMode(r) => {
+            if !s.has_session(r.session_id) {
+                agent_push_immediate_error(mut s, move rpc_id, rpc_session_not_found(r.session_id))
+                return .None
+            }
+            .Some(r.session_id.clone())
+        }
+        .SetSessionConfigOption(r) => {
+            if !s.has_session(r.session_id) {
+                agent_push_immediate_error(mut s, move rpc_id, rpc_session_not_found(r.session_id))
+                return .None
+            }
+            .Some(r.session_id.clone())
+        }
+        .SetSessionTitle(r) => {
+            if !s.has_session(r.session_id) {
+                agent_push_immediate_error(mut s, move rpc_id, rpc_session_not_found(r.session_id))
+                return .None
+            }
+            .Some(r.session_id.clone())
+        }
+        .CloseSession(r) => {
+            if !s.has_session(r.session_id) {
+                agent_push_immediate_error(mut s, move rpc_id, rpc_session_not_found(r.session_id))
+                return .None
+            }
+            .Some(r.session_id.clone())
+        }
+        .DeleteSession(r) => .Some(r.session_id.clone()),
+        .LoadSession(r) => .Some(r.session_id.clone()),
+        .ResumeSession(r) => .Some(r.session_id.clone()),
+        _ => .None,
+    }
+    let call = match try correlator_register_inbound(
+        mut s.correlator,
+        rpc_id.clone(),
+        move method,
+        session_id.clone(),
+    ) {
+        .Ok(c) => c,
+        .Err(err) => {
+            let rpc_err = match err.kind {
+                .PendingLimitExceeded => rpc_overloaded(),
+                _ => rpc_invalid_request(.Some(err.message)),
+            }
+            agent_push_immediate_error(mut s, move rpc_id, move rpc_err)
+            return .None
+        }
+    }
+    match move decoded {
+        .Initialize(request) => {
+            let negotiated = agent_negotiate_version(s.config.supported_versions, request.protocol_version)
+            if s.phase is .Uninitialized {
+                s.phase = .Initializing {
+                    call,
+                    client_version: request.protocol_version,
+                    client_capabilities: request.client_capabilities.clone(),
+                    client_info: request.client_info.clone(),
+                }
+            }
+            .Some(.Initialize { call, request, negotiated_version: negotiated })
+        }
+        .Authenticate(request) => .Some(.Authenticate { call, request }),
+        .Logout(request) => .Some(.Logout { call, request }),
+        .AuthStatus(request) => .Some(.AuthStatus { call, request }),
+        .NewSession(request) => {
+            s.pending_setups.push(PendingSessionSetup {
+                call,
+                session_id: .None,
+                cwd: request.cwd.clone(),
+            })
+            .Some(.NewSession { call, request })
+        }
+        .LoadSession(request) => {
+            s.pending_setups.push(PendingSessionSetup {
+                call,
+                session_id: .Some(request.session_id.clone()),
+                cwd: request.cwd.clone(),
+            })
+            .Some(.LoadSession { call, request })
+        }
+        .ResumeSession(request) => {
+            s.pending_setups.push(PendingSessionSetup {
+                call,
+                session_id: .Some(request.session_id.clone()),
+                cwd: request.cwd.clone(),
+            })
+            .Some(.ResumeSession { call, request })
+        }
+        .CloseSession(request) => .Some(.CloseSession { call, request }),
+        .ListSessions(request) => .Some(.ListSessions { call, request }),
+        .DeleteSession(request) => .Some(.DeleteSession { call, request }),
+        .SetSessionMode(request) => {
+            s.pending_modes.push(PendingModeChange {
+                call,
+                session_id: request.session_id.clone(),
+                mode_id: request.mode_id.clone(),
+            })
+            .Some(.SetSessionMode { call, request })
+        }
+        .SetSessionConfigOption(request) => .Some(.SetSessionConfigOption { call, request }),
+        .SetSessionTitle(request) => .Some(.SetSessionTitle { call, request }),
+        .Prompt(request) => {
+            if agent_find_session(s, request.session_id) is .Some(idx) {
+                s.sessions[idx].active_prompt = .Some(call)
+                s.sessions[idx].cancel_requested = false
+            }
+            .Some(.Prompt { call, request })
+        }
+        .Ext(request) => .Some(.ExtRequest { call, request }),
+    }
+}
+
+priv fn agent_handle_notification(
+    mut s: AgentSession,
+    move note: jsonrpc.Notification,
+) -> Option<AgentEvent> {
+    let decoded = match try decode_client_notification(note) {
+        .Ok(d) => d,
+        .Err(_) => {
+            // Notifications never receive JSON-RPC error responses per JSON-RPC 2.0 & ACP.
+            return .None
+        }
+    }
+    match move decoded {
+        .Cancel(notification) => {
+            let sid = notification.session_id.clone()
+            let active_prompt: Option<CallId> = if agent_find_session(s, sid) is .Some(idx) {
+                if s.sessions[idx].active_prompt is .Some(_) {
+                    s.sessions[idx].cancel_requested = true
+                }
+                s.sessions[idx].active_prompt
+            } else {
+                .None
+            }
+            .Some(.SessionCancelled { session_id: sid, active_prompt, notification })
+        }
+        .CancelRequest(c) => {
+            let call = correlator_mark_inbound_cancelled_by_rpc_id(mut s.correlator, c.request_id)
+            .Some(.RequestCancelled { call, request_id: c.request_id })
+        }
+        .Ext(notification) => .Some(.ExtNotification { notification }),
+    }
+}
+
+priv fn agent_handle_response(mut s: AgentSession, move resp: jsonrpc.Response) -> Option<AgentEvent> {
+    let .Some(pending) = correlator_take_outbound_by_rpc_id(mut s.correlator, resp.id) else {
+        return .Some(.ProtocolError(Error {
+            kind: .UnknownRequestId,
+            message: "received response for unknown agent request id",
+        }))
+    }
+    match move resp.outcome {
+        .Error(error) => .Some(.ResponseError { call: pending.call, method: pending.method, error }),
+        .Result(raw) => match try decode_client_response(pending.method, raw) {
+            .Ok(response) => .Some(.ClientResponse { call: pending.call, response }),
+            .Err(error) => .Some(.ProtocolError { error }),
+        },
+    }
+}
+
+priv fn agent_find_session(s: AgentSession, session_id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn agent_upsert_session(
+    mut s: AgentSession,
+    move session_id: str,
+    move cwd: str,
+    move mode_id: Option<str>,
+) {
+    if agent_find_session(s, session_id) is .Some(idx) {
+        s.sessions[idx].cwd = cwd
+        if move mode_id is .Some(m) {
+            s.sessions[idx].current_mode_id = .Some(m)
+        }
+        return
+    }
+    s.sessions.push(AgentSessionRecord {
+        session_id,
+        cwd,
+        current_mode_id: mode_id,
+        active_prompt: .None,
+        cancel_requested: false,
+    })
+}
+
+priv fn agent_remove_session(mut s: AgentSession, session_id: str) {
+    if agent_find_session(s, session_id) is .Some(idx) {
+        let _ = vec_swap_remove<AgentSessionRecord>(mut s.sessions, idx)
+    }
+}
+
+priv fn agent_take_pending_setup(mut s: AgentSession, call: CallId) -> Option<PendingSessionSetup> {
+    for i in 0..s.pending_setups.len() {
+        if s.pending_setups[i].call == call {
+            return vec_swap_remove<PendingSessionSetup>(mut s.pending_setups, i)
+        }
+    }
+    .None
+}
+
+priv fn agent_take_pending_mode(mut s: AgentSession, call: CallId) -> Option<PendingModeChange> {
+    for i in 0..s.pending_modes.len() {
+        if s.pending_modes[i].call == call {
+            return vec_swap_remove<PendingModeChange>(mut s.pending_modes, i)
+        }
+    }
+    .None
+}

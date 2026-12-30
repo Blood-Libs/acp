@@ -1,0 +1,383 @@
+/// ACP tool call schema types (`ToolCall`, `ToolCallUpdate`, `ToolCallContent`, `Diff`, `ToolCallLocation`).
+namespace acp
+
+/// Category of tool invoked by an agent (`snake_case` on the wire; unknown values map to `Other`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolKind {
+    Read
+    Edit
+    Delete
+    Move
+    Search
+    Execute
+    Think
+    Fetch
+    SwitchMode
+    Other
+}
+
+/// Returns the canonical wire string for `kind`.
+pub fn ToolKind.to_str(kind: ToolKind) -> str {
+    match kind {
+        .Read => "read",
+        .Edit => "edit",
+        .Delete => "delete",
+        .Move => "move",
+        .Search => "search",
+        .Execute => "execute",
+        .Think => "think",
+        .Fetch => "fetch",
+        .SwitchMode => "switch_mode",
+        .Other => "other",
+    }
+}
+
+/// Parses a wire string into `ToolKind`, mapping unrecognized values to `.Other` per ACP v1.
+pub fn ToolKind.from_str(raw: str) -> ToolKind {
+    if raw == "read" { return .Read }
+    if raw == "edit" { return .Edit }
+    if raw == "delete" { return .Delete }
+    if raw == "move" { return .Move }
+    if raw == "search" { return .Search }
+    if raw == "execute" { return .Execute }
+    if raw == "think" { return .Think }
+    if raw == "fetch" { return .Fetch }
+    if raw == "switch_mode" { return .SwitchMode }
+    .Other
+}
+
+impl std.Json for ToolKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.to_str())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ToolKind fails { std.json.Bad } {
+        std.Json.from_json_at<ToolKind>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ToolKind fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        ToolKind.from_str(s)
+    }
+    fn absent() -> ToolKind fails { std.json.Bad } {
+        .Other
+    }
+}
+
+/// Execution lifecycle status of a tool call (`"pending"`, `"in_progress"`, `"completed"`, `"failed"`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ToolCallStatus {
+    Pending
+    InProgress
+    Completed
+    Failed
+}
+
+/// File location accessed or modified by a tool call.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallLocation {
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub line: Option<u32> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ToolCallLocation` for `path`.
+pub fn ToolCallLocation.new(move path: str, line: Option<u32> = .None) -> ToolCallLocation {
+    ToolCallLocation { path, line }
+}
+
+/// Standard content block wrapped inside `ToolCallContent.Content` (`type: "content"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallContentBlock {
+    pub content: ContentBlock
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// File diff payload inside `ToolCallContent.Diff` (`type: "diff"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Diff {
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub old_text: Option<str> = .None
+    pub new_text: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `Diff` for `path`.
+pub fn Diff.new(move path: str, move new_text: str, move old_text: Option<str> = .None) -> Diff {
+    Diff { path, old_text, new_text }
+}
+
+/// Terminal reference embedded in a tool call (`type: "terminal"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallTerminal {
+    pub terminal_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Session reference embedded in a tool call (`type: "session"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallSessionRef {
+    pub session_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Content produced by a tool call, internally tagged by `"type"` (`snake_case`).
+@derive(Eq, Show)
+pub enum ToolCallContent {
+    Content { block: ToolCallContentBlock }
+    Diff { diff: Diff }
+    Terminal { terminal: ToolCallTerminal }
+    Session { session: ToolCallSessionRef }
+}
+
+/// Wraps a `ContentBlock` as `ToolCallContent.Content`.
+pub fn ToolCallContent.content(move content: ContentBlock) -> ToolCallContent {
+    .Content(ToolCallContentBlock { content })
+}
+
+/// Wraps a `Diff` as `ToolCallContent.Diff`.
+pub fn ToolCallContent.diff(move diff: Diff) -> ToolCallContent {
+    .Diff(diff)
+}
+
+/// Wraps a `terminal_id` as `ToolCallContent.Terminal`.
+pub fn ToolCallContent.terminal(move terminal_id: str) -> ToolCallContent {
+    .Terminal(ToolCallTerminal { terminal_id })
+}
+
+/// Wraps a `session_id` as `ToolCallContent.Session`.
+pub fn ToolCallContent.session(move session_id: str) -> ToolCallContent {
+    .Session(ToolCallSessionRef { session_id })
+}
+
+impl std.Json for ToolCallContent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Content(block) => put_tagged_object<ToolCallContentBlock>("type", "content", block, mut out, mut at),
+            .Diff(diff) => put_tagged_object<Diff>("type", "diff", diff, mut out, mut at),
+            .Terminal(term) => put_tagged_object<ToolCallTerminal>("type", "terminal", term, mut out, mut at),
+            .Session(sess) => put_tagged_object<ToolCallSessionRef>("type", "session", sess, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ToolCallContent fails { std.json.Bad } {
+        std.Json.from_json_at<ToolCallContent>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ToolCallContent fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.ToolCallContent")?
+        let obj = bytes[start..end]
+        let tag = read_object_tag(obj, "type", start)?
+        if tag == "content" {
+            return .Content(std.json.decode_bytes<ToolCallContentBlock>(obj)?)
+        }
+        if tag == "diff" {
+            return .Diff(std.json.decode_bytes<Diff>(obj)?)
+        }
+        if tag == "terminal" {
+            return .Terminal(std.json.decode_bytes<ToolCallTerminal>(obj)?)
+        }
+        if tag == "session" {
+            return .Session(std.json.decode_bytes<ToolCallSessionRef>(obj)?)
+        }
+        fail std.json.Bad {
+            at: start,
+            field: .Some("type"),
+            expected: "content|diff|terminal|session",
+            found: .Str,
+        }
+    }
+    fn absent() -> ToolCallContent fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.ToolCallContent", found: .Missing }
+    }
+}
+
+/// Optional fields updated on an existing tool call (`ToolCallUpdate.fields`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallUpdateFields {
+    @std.Json(omit_empty: true)
+    pub kind: Option<ToolKind> = .None
+    @std.Json(omit_empty: true)
+    pub status: Option<ToolCallStatus> = .None
+    @std.Json(omit_empty: true)
+    pub title: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub content: Option<Vec<ToolCallContent>> = .None
+    @std.Json(omit_empty: true)
+    pub locations: Option<Vec<ToolCallLocation>> = .None
+    @std.Json(omit_empty: true)
+    pub raw_input: Option<RawJson> = .None
+    @std.Json(omit_empty: true)
+    pub raw_output: Option<RawJson> = .None
+}
+
+/// Creates an empty `ToolCallUpdateFields`.
+pub fn ToolCallUpdateFields.new() -> ToolCallUpdateFields {
+    ToolCallUpdateFields {}
+}
+
+/// Tool call announcement (`sessionUpdate: "tool_call"`).
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub tool_call_id: str
+    pub title: str
+    pub name: Option<str> = .None
+    pub kind: ToolKind = .Other
+    pub status: ToolCallStatus = .Pending
+    pub content: Vec<ToolCallContent> = []
+    pub locations: Vec<ToolCallLocation> = []
+    pub raw_input: Option<RawJson> = .None
+    pub raw_output: Option<RawJson> = .None
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ToolCall` with required `tool_call_id` and `title`.
+pub fn ToolCall.new(move tool_call_id: str, move title: str) -> ToolCall {
+    ToolCall { tool_call_id, title }
+}
+
+/// Applies incremental `fields` updates onto `tc` (collections replace existing values per ACP spec).
+pub fn ToolCall.apply_update(mut tc: ToolCall, move fields: ToolCallUpdateFields) {
+    if move fields.title is .Some(t) { tc.title = t }
+    if move fields.name is .Some(n) { tc.name = .Some(n) }
+    if fields.kind is .Some(k) { tc.kind = k }
+    if fields.status is .Some(s) { tc.status = s }
+    if move fields.content is .Some(c) { tc.content = c }
+    if move fields.locations is .Some(l) { tc.locations = l }
+    if move fields.raw_input is .Some(ri) { tc.raw_input = .Some(ri) }
+    if move fields.raw_output is .Some(ro) { tc.raw_output = .Some(ro) }
+}
+
+/// Wire mirror for `ToolCall` that omits default `kind` (`.Other`) and default `status` (`.Pending`),
+/// matching `agent-client-protocol-schema` v1's `skip_serializing_if = "is_default"`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolCallWire {
+    priv tool_call_id: str
+    priv title: str
+    @std.Json(omit_empty: true)
+    priv name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    priv kind: Option<ToolKind> = .None
+    @std.Json(omit_empty: true)
+    priv status: Option<ToolCallStatus> = .None
+    @std.Json(omit_empty: true)
+    priv content: Vec<ToolCallContent> = []
+    @std.Json(omit_empty: true)
+    priv locations: Vec<ToolCallLocation> = []
+    @std.Json(omit_empty: true)
+    priv raw_input: Option<RawJson> = .None
+    @std.Json(omit_empty: true)
+    priv raw_output: Option<RawJson> = .None
+    @std.Json(rename: "_meta", omit_empty: true)
+    priv meta: Option<Meta> = .None
+}
+
+impl std.Json for ToolCall {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = ToolCallWire {
+            tool_call_id: x.tool_call_id.clone(),
+            title: x.title.clone(),
+            name: x.name.clone(),
+            kind: if x.kind is .Other { .None } else { .Some(x.kind) },
+            status: if x.status is .Pending { .None } else { .Some(x.status) },
+            content: x.content.clone(),
+            locations: x.locations.clone(),
+            raw_input: x.raw_input.clone(),
+            raw_output: x.raw_output.clone(),
+            meta: x.meta.clone(),
+        }
+        std.Json.to_json(w, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ToolCall fails { std.json.Bad } {
+        std.Json.from_json_at<ToolCall>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ToolCall fails { std.json.Bad } {
+        let w = std.Json.from_json_at<ToolCallWire>(bytes, mut at, depth)?
+        ToolCall {
+            tool_call_id: w.tool_call_id,
+            title: w.title,
+            name: w.name,
+            kind: w.kind ?? .Other,
+            status: w.status ?? .Pending,
+            content: w.content,
+            locations: w.locations,
+            raw_input: w.raw_input,
+            raw_output: w.raw_output,
+            meta: w.meta,
+        }
+    }
+    fn absent() -> ToolCall fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.ToolCall", found: .Missing }
+    }
+}
+
+/// Incremental update to an existing tool call (`sessionUpdate: "tool_call_update"`).
+///
+/// `fields` is flattened directly onto the JSON object alongside `toolCallId` and `_meta`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallUpdate {
+    pub tool_call_id: str
+    @std.Json(flatten: true)
+    pub fields: ToolCallUpdateFields
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates a `ToolCallUpdate` for `tool_call_id`.
+pub fn ToolCallUpdate.new(
+    move tool_call_id: str,
+    move fields: ToolCallUpdateFields = ToolCallUpdateFields {},
+) -> ToolCallUpdate {
+    ToolCallUpdate { tool_call_id, fields }
+}
+
+/// Attempts to materialize a full `ToolCall` from a `ToolCallUpdate` (requires `fields.title`).
+pub fn ToolCall.from_update(move update: ToolCallUpdate) -> ToolCall fails { Error } {
+    let .Some(title) = move update.fields.title else {
+        fail Error { kind: .InvalidState, message: "title is required to construct a ToolCall" }
+    }
+    ToolCall {
+        tool_call_id: update.tool_call_id,
+        title,
+        name: update.fields.name,
+        kind: update.fields.kind ?? .Other,
+        status: update.fields.status ?? .Pending,
+        content: update.fields.content ?? [],
+        locations: update.fields.locations ?? [],
+        raw_input: update.fields.raw_input,
+        raw_output: update.fields.raw_output,
+        meta: update.meta,
+    }
+}
+
+/// Converts a `ToolCall` into a full `ToolCallUpdate` snapshot.
+pub fn ToolCall.to_update(tc: ToolCall) -> ToolCallUpdate {
+    ToolCallUpdate {
+        tool_call_id: tc.tool_call_id.clone(),
+        fields: ToolCallUpdateFields {
+            kind: .Some(tc.kind),
+            status: .Some(tc.status),
+            title: .Some(tc.title.clone()),
+            name: tc.name.clone(),
+            content: .Some(tc.content.clone()),
+            locations: .Some(tc.locations.clone()),
+            raw_input: tc.raw_input.clone(),
+            raw_output: tc.raw_output.clone(),
+        },
+        meta: tc.meta.clone(),
+    }
+}

@@ -1,0 +1,107 @@
+/// Unit tests for `acp.LineFramer` and NDJSON line encoding.
+namespace acp
+
+@derive(Eq, Show)
+priv enum Framed {
+    Line { text: str }
+    TooLong
+}
+
+priv fn drain_chunked(input: [u8], max_line_bytes: u64, chunk_size: u64) -> Vec<Framed>
+    fails { Error, std.Malformed }
+{
+    let framer = LineFramer.new(max_line_bytes)?
+    let out = std.bytes.Bytes.new()
+    let got: Vec<Framed> = []
+    let offset = 0u64
+    while offset < input.len() {
+        let end = if input.len() - offset < chunk_size {
+            input.len()
+        } else {
+            offset + chunk_size
+        }
+        let pos = offset
+        while pos < end {
+            match framer.feed(input[pos..end], mut out) {
+                .Line(consumed) => {
+                    got.push(.Line(out.to_str()?))
+                    pos += consumed
+                }
+                .TooLong(consumed) => {
+                    got.push(.TooLong)
+                    pos += consumed
+                }
+                .NeedMore => {
+                    pos = end
+                }
+            }
+        }
+        offset = end
+    }
+    match framer.finish_into(mut out) {
+        .Line => got.push(.Line(out.to_str()?)),
+        .TooLong => got.push(.TooLong),
+        .Empty => (),
+    }
+    got
+}
+
+test "LineFramer rejects zero max_line_bytes" {
+    let res = try LineFramer.new(0u64)
+    assert res is .Err(Error { kind: .InvalidConfig, .. })
+}
+
+test "LineFramer splits LF, CRLF, and ignores blank lines across chunk boundaries" {
+    let wire = "\n{\"a\":1}\n\r\n{\"b\":2}\r\n{\"c\":3}"
+    let expected: Vec<Framed> = [
+        .Line("{\"a\":1}"),
+        .Line("{\"b\":2}"),
+        .Line("{\"c\":3}"),
+    ]
+    let sizes: [u64; 5] = [1u64, 2u64, 3u64, 7u64, 64u64]
+    for sz in sizes {
+        let got = drain_chunked(wire, 64u64, sz)?
+        assert got == expected
+    }
+}
+
+test "LineFramer accepts exact max_line_bytes with CRLF split across chunks" {
+    let wire = "12345\r\n67890\n"
+    let expected: Vec<Framed> = [.Line("12345"), .Line("67890")]
+    let got1 = drain_chunked(wire, 5u64, 1u64)?
+    assert got1 == expected
+    let got2 = drain_chunked(wire, 5u64, 6u64)?
+    assert got2 == expected
+}
+
+test "LineFramer discards oversized line and resynchronizes on next valid line" {
+    let wire = "ok\n0123456789abcdef\nafter\n"
+    let expected: Vec<Framed> = [.Line("ok"), .TooLong, .Line("after")]
+    let sizes: [u64; 4] = [1u64, 3u64, 5u64, 128u64]
+    for sz in sizes {
+        let got = drain_chunked(wire, 6u64, sz)?
+        assert got == expected
+    }
+}
+
+test "LineFramer reports TooLong on unterminated oversized trailing line at EOF" {
+    let wire = "ok\n0123456789"
+    let got = drain_chunked(wire, 4u64, 2u64)?
+    let expected: Vec<Framed> = [.Line("ok"), .TooLong]
+    assert got == expected
+}
+
+test "encode_ndjson_line appends newline and rejects embedded CR/LF" {
+    let line = encode_ndjson_line("{\"jsonrpc\":\"2.0\"}")?
+    assert line.to_str()? == "{\"jsonrpc\":\"2.0\"}\n"
+
+    assert !has_embedded_newline("{\"ok\":true}")
+    assert has_embedded_newline("{\"a\":1}\n{\"b\":2}")
+    assert has_embedded_newline("{\"a\":1}\r")
+
+    let bad_lf = try encode_ndjson_line("a\nb")
+    assert bad_lf is .Err(Error { kind: .EmbeddedNewline, .. })
+
+    let bad_cr = try encode_ndjson_line("a\rb")
+    assert bad_cr is .Err(Error { kind: .EmbeddedNewline, .. })
+}

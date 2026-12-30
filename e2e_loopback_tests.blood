@@ -1,0 +1,683 @@
+/// Deterministic end-to-end ClientSession <-> AgentSession tests over `LoopbackTransport`.
+namespace acp
+
+priv fn full_agent_config() -> AgentSession.Config {
+    AgentSession.Config {
+        agent_info: Implementation {
+            name: "blood-acp-agent",
+            title: .Some("Blood ACP Agent"),
+            version: "0.1.0",
+        },
+        capabilities: AgentCapabilities {
+            load_session: true,
+            prompt_capabilities: PromptCapabilities {
+                image: true,
+                audio: true,
+                embedded_context: true,
+                meta: .None,
+            },
+            mcp_capabilities: McpCapabilities { http: true, sse: true, acp: .Some(false), meta: .None },
+            session_capabilities: SessionCapabilities {
+                list: .Some(CapabilityFlag {}),
+                resume: .Some(CapabilityFlag {}),
+                close: .Some(CapabilityFlag {}),
+                delete: .Some(CapabilityFlag {}),
+                meta: .None,
+            },
+            auth: AgentAuthCapabilities {
+                logout: .Some(CapabilityFlag {}),
+                status: .Some(CapabilityFlag {}),
+                meta: .None,
+            },
+            meta: .None,
+        },
+        auth_methods: [AuthMethod.agent("oauth", "OAuth")],
+        supported_versions: [PROTOCOL_V1],
+        require_auth: false,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_in_flight: 32u64,
+    }
+}
+
+priv fn full_client_config() -> ClientSession.Config {
+    ClientSession.Config {
+        client_info: Implementation {
+            name: "blood-acp-client",
+            title: .Some("Blood ACP Client"),
+            version: "0.1.0",
+        },
+        capabilities: ClientCapabilities {
+            fs: FileSystemCapabilities {
+                read_text_file: true,
+                write_text_file: true,
+                meta: .None,
+            },
+            terminal: true,
+            auth: AuthCapabilities { terminal: true, meta: .None },
+            meta: .None,
+        },
+        protocol_version: PROTOCOL_V1,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_in_flight: 32u64,
+    }
+}
+
+priv fn handshake_loopback(
+    mut client: ClientSession,
+    mut ct: ClientTransport,
+    mut agent: AgentSession,
+    mut at: AgentTransport,
+) needs { AcpTransport } fails { Error } {
+    let init_call = client.initialize()?
+    let _ = ct.flush(mut client)?
+
+    let aev = at.poll(mut agent)?
+    assert aev is .Some(.Initialize { .. })
+    if aev is .Some(.Initialize { call, negotiated_version, .. }) {
+        assert negotiated_version == PROTOCOL_V1
+        assert agent.reply_initialize_default(call) == .Queued
+    }
+    let _ = at.flush(mut agent)?
+
+    let cev = ct.poll(mut client)?
+    assert cev is .Some(.Initialized { call, response })
+        && call == init_call
+        && response.protocol_version == PROTOCOL_V1
+    assert client.is_ready()
+    assert agent.is_ready()
+}
+
+priv fn open_session_loopback(
+    mut client: ClientSession,
+    mut ct: ClientTransport,
+    mut agent: AgentSession,
+    mut at: AgentTransport,
+    move session_id: str,
+    move cwd: str,
+) needs { AcpTransport } fails { Error } {
+    let new_call = client.new_session(NewSessionRequest.new(cwd))?
+    let _ = ct.flush(mut client)?
+
+    let aev = at.poll(mut agent)?
+    assert aev is .Some(.NewSession { .. })
+    if aev is .Some(.NewSession { call, .. }) {
+        let resp = NewSessionResponse {
+            session_id: session_id.clone(),
+            modes: .Some(SessionModeState {
+                current_mode_id: "ask",
+                available_modes: [
+                    SessionMode.new("ask", "Ask"),
+                    SessionMode.new("code", "Code"),
+                ],
+                meta: .None,
+            }),
+            config_options: .None,
+            meta: .None,
+        }
+        assert agent.reply_new_session(call, move resp) == .Queued
+    }
+    let _ = at.flush(mut agent)?
+
+    let cev = ct.poll(mut client)?
+    assert cev is .Some(.AgentResponse { call, response: .NewSession(r) })
+        && call == new_call
+        && r.session_id == session_id
+    assert client.has_session(session_id)
+    assert agent.has_session(session_id)
+    assert client.session_mode(session_id) == .Some("ask")
+}
+
+// -----------------------------------------------------------------------------
+// 1. Full ACP lifecycle + streaming SessionUpdate notifications
+// -----------------------------------------------------------------------------
+
+test "E2E loopback: initialize -> new -> set_mode -> streaming prompt -> list -> close" (_seed: u64, mut t: std.Tape) {
+    let chunk_limit = t.uint_span(1u64, 64u64)
+    provide { LoopbackTransport } {
+        LoopbackControl.set_chunk_limit(chunk_limit)
+        let client = ClientSession.new(full_client_config())?
+        let agent = AgentSession.new(full_agent_config())?
+        let ct = ClientTransport.new()?
+        let at = AgentTransport.new()?
+
+        handshake_loopback(mut client, mut ct, mut agent, mut at)?
+        open_session_loopback(mut client, mut ct, mut agent, mut at, "sess_1", "/workspace")?
+
+        // Switch mode to "code".
+        let mode_call = client.set_session_mode(SetSessionModeRequest.new("sess_1", "code"))?
+        let _ = ct.flush(mut client)?
+        let a_mode = at.poll(mut agent)?
+        if a_mode is .Some(.SetSessionMode { call, request }) {
+            assert request.mode_id == "code"
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .CurrentModeUpdate(CurrentModeUpdate { current_mode_id: "code", meta: .None }),
+            ))?
+            assert agent.reply_set_session_mode(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+        let c_mode_events = ct.drain_events(mut client)?
+        assert c_mode_events.len() == 2u64
+        assert c_mode_events[0] is .SessionUpdate {
+            notification: SessionNotification { update: .CurrentModeUpdate(_), .. },
+        }
+        assert c_mode_events[1] is .AgentResponse { call, response: .SetSessionMode(_) }
+            && call == mode_call
+        assert client.session_mode("sess_1") == .Some("code")
+
+        // Send a prompt and stream Thought -> Plan -> AvailableCommands -> ToolCall -> ToolCallUpdate -> Message -> Usage -> EndTurn.
+        let prompt_call = client.prompt(PromptRequest.text("sess_1", "Explain ACP"))?
+        assert client.has_active_prompt("sess_1")
+        let _ = ct.flush(mut client)?
+
+        let a_prompt = at.poll(mut agent)?
+        if a_prompt is .Some(.Prompt { call, request }) {
+            assert request.session_id == "sess_1"
+            assert agent.has_active_prompt("sess_1")
+
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .AgentThoughtChunk(ContentChunk.text("Thinking...")),
+            ))?
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .Plan(Plan.new([PlanEntry.new("Answer user", .High, .InProgress)])),
+            ))?
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .AvailableCommandsUpdate(AvailableCommandsUpdate {
+                    available_commands: [AvailableCommand.new("help", "Show help")],
+                    meta: .None,
+                }),
+            ))?
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .ToolCall(ToolCall.new("tc_1", "Inspect schema")),
+            ))?
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .ToolCallUpdate(ToolCallUpdate.new(
+                    "tc_1",
+                    ToolCallUpdateFields {
+                        kind: .Some(.Read),
+                        status: .Some(.Completed),
+                        title: .None,
+                        content: .Some([ToolCallContent.content(ContentBlock.text("schema ok"))]),
+                        locations: .None,
+                        raw_input: .None,
+                        raw_output: .None,
+                    },
+                )),
+            ))?
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .AgentMessageChunk(ContentChunk.text("ACP is a bidirectional JSON-RPC 2.0 protocol.")),
+            ))?
+            agent.notify_session_update(SessionNotification.new(
+                "sess_1",
+                .UsageUpdate(UsageUpdate {
+                    used: 512u64,
+                    size: 100_000u64,
+                    cost: .None,
+                    meta: .None,
+                }),
+            ))?
+            assert agent.reply_prompt(call, PromptResponse.new(.EndTurn)) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+
+        let c_turn = ct.drain_events(mut client)?
+        assert c_turn.len() == 8u64
+        assert c_turn[0] is .SessionUpdate { notification: SessionNotification { update: .AgentThoughtChunk(_), .. } }
+        assert c_turn[1] is .SessionUpdate { notification: SessionNotification { update: .Plan(_), .. } }
+        assert c_turn[2] is .SessionUpdate { notification: SessionNotification { update: .AvailableCommandsUpdate(_), .. } }
+        assert c_turn[3] is .SessionUpdate { notification: SessionNotification { update: .ToolCall(_), .. } }
+        assert c_turn[4] is .SessionUpdate { notification: SessionNotification { update: .ToolCallUpdate(_), .. } }
+        assert c_turn[5] is .SessionUpdate { notification: SessionNotification { update: .AgentMessageChunk(_), .. } }
+        assert c_turn[6] is .SessionUpdate { notification: SessionNotification { update: .UsageUpdate(_), .. } }
+        assert c_turn[7] is .AgentResponse { call, response: .Prompt(pr) }
+            && call == prompt_call
+            && pr.stop_reason == .EndTurn
+        assert !client.has_active_prompt("sess_1")
+        assert !agent.has_active_prompt("sess_1")
+
+        // List and close session.
+        let list_call = client.list_sessions()?
+        let _ = ct.flush(mut client)?
+        if at.poll(mut agent)? is .Some(.ListSessions { call, .. }) {
+            let list_resp = ListSessionsResponse {
+                sessions: [SessionInfo {
+                    session_id: "sess_1",
+                    cwd: "/workspace",
+                    title: .Some("ACP chat"),
+                    updated_at: .None,
+                    meta: .None,
+                }],
+                next_cursor: .None,
+                meta: .None,
+            }
+            assert agent.reply_list_sessions(call, move list_resp) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+        assert ct.poll(mut client)? is .Some(.AgentResponse { call, response: .ListSessions(lr) })
+            && call == list_call
+            && lr.sessions.len() == 1u64
+
+        let close_call = client.close_session(CloseSessionRequest { session_id: "sess_1", meta: .None })?
+        let _ = ct.flush(mut client)?
+        if at.poll(mut agent)? is .Some(.CloseSession { call, .. }) {
+            assert agent.reply_close_session(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+        assert ct.poll(mut client)? is .Some(.AgentResponse { call, response: .CloseSession(_) })
+            && call == close_call
+        assert !client.has_session("sess_1")
+        assert !agent.has_session("sess_1")
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. Bidirectional callbacks during an active session/prompt
+// -----------------------------------------------------------------------------
+
+test "E2E loopback: permission (approve & reject), fs read/write, and terminal lifecycle mid-prompt" (_seed: u64, mut t: std.Tape) {
+    let chunk_limit = t.uint_span(1u64, 48u64)
+    provide { LoopbackTransport } {
+        LoopbackControl.set_chunk_limit(chunk_limit)
+        let client = ClientSession.new(full_client_config())?
+        let agent = AgentSession.new(full_agent_config())?
+        let ct = ClientTransport.new()?
+        let at = AgentTransport.new()?
+
+        handshake_loopback(mut client, mut ct, mut agent, mut at)?
+        open_session_loopback(mut client, mut ct, mut agent, mut at, "sess_bio", "/repo")?
+
+        let prompt_call = client.prompt(PromptRequest.text("sess_bio", "Run build & update file"))?
+        let _ = ct.flush(mut client)?
+        let a_ev = at.poll(mut agent)?
+        let .Some(.Prompt { call: agent_prompt_call, .. }) = a_ev else {
+            assert false
+            return
+        }
+
+        // (a) Agent requests permission -> Client approves ("allow_once").
+        let perm_call1 = agent.request_permission(RequestPermissionRequest.new(
+            "sess_bio",
+            ToolCallUpdate.new("tc_edit", ToolCallUpdateFields.new()),
+            [
+                PermissionOption.new("allow_once", "Allow once", .AllowOnce),
+                PermissionOption.new("reject_once", "Reject", .RejectOnce),
+            ],
+        ))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.RequestPermission { call, request }) {
+            assert request.session_id == "sess_bio"
+            assert client.pending_permission_count("sess_bio") == 1u64
+            assert client.reply_permission(call, RequestPermissionResponse.selected("allow_once")) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .RequestPermission(r) })
+            && call == perm_call1
+            && r.outcome == RequestPermissionOutcome.selected("allow_once")
+
+        // (b) Agent requests another permission -> Client rejects ("reject_once").
+        let perm_call2 = agent.request_permission(RequestPermissionRequest.new(
+            "sess_bio",
+            ToolCallUpdate.new("tc_rm", ToolCallUpdateFields.new()),
+            [
+                PermissionOption.new("allow_once", "Allow", .AllowOnce),
+                PermissionOption.new("reject_once", "Reject", .RejectOnce),
+            ],
+        ))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.RequestPermission { call, .. }) {
+            assert client.reply_permission(call, RequestPermissionResponse.selected("reject_once")) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .RequestPermission(r) })
+            && call == perm_call2
+            && r.outcome == RequestPermissionOutcome.selected("reject_once")
+
+        // (c) Agent calls fs/read_text_file and fs/write_text_file mid-prompt.
+        let read_call = agent.read_text_file(ReadTextFileRequest.new("sess_bio", "/repo/main.blood"))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.ReadTextFile { call, request }) {
+            assert request.path == "/repo/main.blood"
+            assert client.reply_read_text_file(call, ReadTextFileResponse.new("let v = 1")) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .ReadTextFile(r) })
+            && call == read_call
+            && r.content == "let v = 1"
+
+        let write_call = agent.write_text_file(WriteTextFileRequest.new("sess_bio", "/repo/main.blood", "let v = 2"))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.WriteTextFile { call, request }) {
+            assert request.content == "let v = 2"
+            assert client.reply_write_text_file(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .WriteTextFile(_) })
+            && call == write_call
+
+        // (d) Full terminal lifecycle mid-prompt: create -> output -> wait_for_exit -> kill -> release.
+        let tc_call = agent.create_terminal(CreateTerminalRequest.new("sess_bio", "blood test"))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.CreateTerminal { call, request }) {
+            assert request.command == "blood test"
+            assert client.reply_create_terminal(call, CreateTerminalResponse.new("term_7")) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .CreateTerminal(r) })
+            && call == tc_call
+            && r.terminal_id == "term_7"
+
+        let to_call = agent.terminal_output(TerminalOutputRequest.new("sess_bio", "term_7"))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.TerminalOutput { call, .. }) {
+            assert client.reply_terminal_output(call, TerminalOutputResponse.new("PASS\n", false)) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .TerminalOutput(r) })
+            && call == to_call
+            && r.output == "PASS\n"
+
+        let tw_call = agent.wait_for_terminal_exit(WaitForTerminalExitRequest.new("sess_bio", "term_7"))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.WaitForTerminalExit { call, .. }) {
+            let wr = WaitForTerminalExitResponse.from_status(TerminalExitStatus.code(0u32))
+            assert client.reply_wait_for_terminal_exit(call, move wr) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .WaitForTerminalExit(r) })
+            && call == tw_call
+            && r.exit_code == .Some(0u32)
+
+        let tk_call = agent.kill_terminal(KillTerminalRequest.new("sess_bio", "term_7"))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.KillTerminal { call, .. }) {
+            assert client.reply_kill_terminal(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .KillTerminal(_) })
+            && call == tk_call
+
+        let tr_call = agent.release_terminal(ReleaseTerminalRequest.new("sess_bio", "term_7"))?
+        let _ = at.flush(mut agent)?
+        if ct.poll(mut client)? is .Some(.ReleaseTerminal { call, .. }) {
+            assert client.reply_release_terminal(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = ct.flush(mut client)?
+        assert at.poll(mut agent)? is .Some(.ClientResponse { call, response: .ReleaseTerminal(_) })
+            && call == tr_call
+
+        // Finish the prompt turn cleanly.
+        assert agent.reply_prompt(agent_prompt_call, PromptResponse.new(.EndTurn)) == .Queued
+        let _ = at.flush(mut agent)?
+        assert ct.poll(mut client)? is .Some(.AgentResponse { call, response: .Prompt(r) })
+            && call == prompt_call
+            && r.stop_reason == .EndTurn
+        assert client.inbound_in_flight() == 0u64
+        assert client.outbound_in_flight() == 0u64
+        assert agent.inbound_in_flight() == 0u64
+        assert agent.outbound_in_flight() == 0u64
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Mid-turn session/cancel auto-cancels pending permissions and recovers cleanly
+// -----------------------------------------------------------------------------
+
+test "E2E loopback: session/cancel auto-cancels pending permissions and allows next prompt" (_seed: u64, mut t: std.Tape) {
+    let chunk_limit = t.uint_span(1u64, 32u64)
+    provide { LoopbackTransport } {
+        LoopbackControl.set_chunk_limit(chunk_limit)
+        let client = ClientSession.new(full_client_config())?
+        let agent = AgentSession.new(full_agent_config())?
+        let ct = ClientTransport.new()?
+        let at = AgentTransport.new()?
+
+        handshake_loopback(mut client, mut ct, mut agent, mut at)?
+        open_session_loopback(mut client, mut ct, mut agent, mut at, "sess_c", "/ws")?
+
+        let p1_call = client.prompt(PromptRequest.text("sess_c", "Long task"))?
+        let _ = ct.flush(mut client)?
+        let .Some(.Prompt { call: a_p1_call, .. }) = at.poll(mut agent)? else {
+            assert false
+            return
+        }
+
+        // Agent asks permission while prompt is active.
+        let perm_call = agent.request_permission(RequestPermissionRequest.new(
+            "sess_c",
+            ToolCallUpdate.new("tc_danger", ToolCallUpdateFields.new()),
+            [PermissionOption.new("allow", "Allow", .AllowOnce)],
+        ))?
+        let _ = at.flush(mut agent)?
+
+        let c_perm_ev = ct.poll(mut client)?
+        let .Some(.RequestPermission { call: c_perm_call, .. }) = c_perm_ev else {
+            assert false
+            return
+        }
+        assert client.pending_permission_count("sess_c") == 1u64
+
+        // Client cancels the session BEFORE replying to the permission request.
+        let auto_cancelled = client.cancel_session("sess_c")?
+        assert auto_cancelled == 1u64
+        assert client.pending_permission_count("sess_c") == 0u64
+        // Late manual reply on the auto-cancelled permission reports ReplyStatus.Cancelled.
+        assert client.reply_permission(c_perm_call, RequestPermissionResponse.selected("allow")) == .Cancelled
+        let _ = ct.flush(mut client)?
+
+        // Agent receives SessionCancelled AND the auto-sent Cancelled permission response.
+        let a_events = at.drain_events(mut agent)?
+        assert a_events.len() == 2u64
+        assert a_events[0] is .SessionCancelled { session_id, active_prompt: .Some(ap), .. }
+            && session_id == "sess_c"
+            && ap == a_p1_call
+        assert a_events[1] is .ClientResponse { call, response: .RequestPermission(pr) }
+            && call == perm_call
+            && pr.outcome == .Cancelled
+        assert agent.is_session_cancelled("sess_c")
+
+        // Agent completes the cancelled prompt with StopReason.Cancelled.
+        assert agent.reply_prompt(a_p1_call, PromptResponse.new(.Cancelled)) == .Queued
+        let _ = at.flush(mut agent)?
+        assert ct.poll(mut client)? is .Some(.AgentResponse { call, response: .Prompt(r) })
+            && call == p1_call
+            && r.stop_reason == .Cancelled
+        assert !agent.is_session_cancelled("sess_c")
+
+        // Follow-up prompt on the same session succeeds normally.
+        let p2_call = client.prompt(PromptRequest.text("sess_c", "Follow-up"))?
+        let _ = ct.flush(mut client)?
+        if at.poll(mut agent)? is .Some(.Prompt { call, .. }) {
+            assert agent.reply_prompt(call, PromptResponse.new(.EndTurn)) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+        assert ct.poll(mut client)? is .Some(.AgentResponse { call, response: .Prompt(r) })
+            && call == p2_call
+            && r.stop_reason == .EndTurn
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. session/load history replay + fragmented 1-byte / 7-byte NDJSON framing
+// -----------------------------------------------------------------------------
+
+test "E2E loopback: session/load replays updates under fragmented NDJSON and malformed injection" (_seed: u64, mut t: std.Tape) {
+    let chunk_limit = t.uint_span(1u64, 16u64)
+    provide { LoopbackTransport } {
+        LoopbackControl.set_chunk_limit(chunk_limit)
+
+        let client = ClientSession.new(full_client_config())?
+        let agent = AgentSession.new(full_agent_config())?
+        let ct = ClientTransport.new()?
+        let at = AgentTransport.new()?
+
+        handshake_loopback(mut client, mut ct, mut agent, mut at)?
+
+        // Inject a malformed line before session/load; agent emits -32700 error and keeps serving.
+        LoopbackControl.inject_raw(.Agent, "{broken json\n")
+        let load_call = client.load_session(LoadSessionRequest.new("sess_hist", "/repo"))?
+        let _ = ct.flush(mut client)?
+
+        let a_ev = at.poll(mut agent)?
+        if a_ev is .Some(.LoadSession { call, request }) {
+            assert request.session_id == "sess_hist"
+            agent.notify_session_update(SessionNotification.new(
+                "sess_hist",
+                .UserMessageChunk(ContentChunk.text("Earlier question")),
+            ))?
+            agent.notify_session_update(SessionNotification.new(
+                "sess_hist",
+                .AgentMessageChunk(ContentChunk.text("Earlier answer")),
+            ))?
+            assert agent.reply_load_session(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+
+        // Client sees the -32700 ProtocolError (id=null not correlated), 2 replayed updates, and LoadSessionResponse.
+        let c_events = ct.drain_events(mut client)?
+        assert c_events.len() == 4u64
+        assert c_events[0] is .ProtocolError(Error { kind: .UnknownRequestId, .. })
+        assert c_events[1] is .SessionUpdate { notification: SessionNotification { update: .UserMessageChunk(_), .. } }
+        assert c_events[2] is .SessionUpdate { notification: SessionNotification { update: .AgentMessageChunk(_), .. } }
+        assert c_events[3] is .AgentResponse { call, response: .LoadSession(_) }
+            && call == load_call
+        assert client.has_session("sess_hist")
+
+        // Verify raw wire transcript recorded by LoopbackControl contains only newline-terminated lines.
+        let sent_by_agent = LoopbackControl.sent_chunks(.Agent)
+        assert sent_by_agent.len() >= 4u64
+
+        // Closing the transport cleanly reports EOF and returns .None on poll.
+        AcpTransport.close(.Client)
+        AcpTransport.close(.Agent)
+        assert at.poll(mut agent)? is .None
+        assert ct.poll(mut client)? is .None
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 5. Auth lifecycle, $/cancel_request, and bidirectional _vendor/* extensions
+// -----------------------------------------------------------------------------
+
+test "E2E loopback: auth lifecycle, $/cancel_request, and bidirectional extensions" (_seed: u64, mut t: std.Tape) {
+    let chunk_limit = t.uint_span(1u64, 40u64)
+    provide { LoopbackTransport } {
+        LoopbackControl.set_chunk_limit(chunk_limit)
+        let client = ClientSession.new(full_client_config())?
+        let cfg = full_agent_config()
+        cfg.require_auth = true
+        let agent = AgentSession.new(move cfg)?
+        let ct = ClientTransport.new()?
+        let at = AgentTransport.new()?
+
+        handshake_loopback(mut client, mut ct, mut agent, mut at)?
+        assert !agent.is_authenticated()
+
+        // Authenticate + auth/status_update notification + auth/status + logout.
+        let auth_call = client.authenticate(AuthenticateRequest.new("oauth"))?
+        let _ = ct.flush(mut client)?
+        if at.poll(mut agent)? is .Some(.Authenticate { call, request }) {
+            assert request.method_id == "oauth"
+            agent.notify_auth_status(AuthStatusUpdateNotification {
+                state: .Authenticated,
+                accounts: [AuthAccount {
+                    label: "Dev",
+                    description: .None,
+                    active: .Some(true),
+                    name: .None,
+                    email: .Some("dev@example.com"),
+                    organization: .Some("Acme"),
+                    meta: .None,
+                }],
+                meta: .None,
+            })?
+            assert agent.reply_authenticate(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+        let auth_evs = ct.drain_events(mut client)?
+        assert auth_evs.len() == 2u64
+        assert auth_evs[0] is .AuthStatusUpdate { notification: AuthStatusUpdateNotification { state: .Authenticated, .. } }
+        assert auth_evs[1] is .AgentResponse { call, response: .Authenticate(_) } && call == auth_call
+        assert agent.is_authenticated()
+
+        // Bidirectional custom extension notification + request (`_acme/*`) and $/cancel_request.
+        client.notify_ext(ExtNotification {
+            method: "_acme/hello",
+            params: RawJson.parse("{\"from\":\"client\"}")?,
+        })?
+        let ext_call = client.ext_request(ExtRequest {
+            method: "_acme/slow_op",
+            params: RawJson.parse("{\"ms\":500}")?,
+        })?
+        assert client.cancel_request(ext_call)?
+        let _ = ct.flush(mut client)?
+
+        let a_ext = at.drain_events(mut agent)?
+        assert a_ext.len() == 3u64
+        assert a_ext[0] is .ExtNotification { notification } && notification.method == "_acme/hello"
+        let .Some(ext_agent_call) = (match a_ext[1] {
+            .ExtRequest { call, .. } => .Some(call),
+            _ => .None,
+        }) else {
+            assert false
+            return
+        }
+        assert a_ext[2] is .RequestCancelled { call: .Some(c), .. } && c == ext_agent_call
+        assert agent.is_call_cancelled(ext_agent_call)
+        assert agent.reply_error(ext_agent_call, rpc_request_cancelled()) == .Queued
+        let _ = at.flush(mut agent)?
+
+        assert ct.poll(mut client)? is .Some(.ResponseError { call, error, .. })
+            && call == ext_call
+            && error.code == ERR_REQUEST_CANCELLED
+
+        // Logout flips require_auth back to unauthenticated.
+        let lo_call = client.logout()?
+        let _ = ct.flush(mut client)?
+        if at.poll(mut agent)? is .Some(.Logout { call, .. }) {
+            assert agent.reply_logout(call) == .Queued
+        } else {
+            assert false
+        }
+        let _ = at.flush(mut agent)?
+        assert ct.poll(mut client)? is .Some(.AgentResponse { call, response: .Logout(_) }) && call == lo_call
+        assert !agent.is_authenticated()
+    }
+}

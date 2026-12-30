@@ -1,0 +1,156 @@
+/// MCP server configuration types passed in ACP session setup requests (`Stdio`, `Http`, `Sse`, `Acp`).
+namespace acp
+
+/// Environment variable key/value pair for `McpServerStdio` and `CreateTerminalRequest`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EnvVariable {
+    pub name: str
+    pub value: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `EnvVariable`.
+pub fn EnvVariable.new(move name: str, move value: str) -> EnvVariable {
+    EnvVariable { name, value }
+}
+
+/// HTTP header name/value pair for `McpServerHttp` and `McpServerSse`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `HttpHeader`.
+pub fn HttpHeader.new(move name: str, move value: str) -> HttpHeader {
+    HttpHeader { name, value }
+}
+
+/// Stdio MCP server transport configuration (untagged on the wire; also accepts `"type": "stdio"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpServerStdio {
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub env: Vec<EnvVariable> = []
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `McpServerStdio`.
+pub fn McpServerStdio.new(move name: str, move command: str) -> McpServerStdio {
+    McpServerStdio { name, command }
+}
+
+/// HTTP MCP server transport configuration (`type: "http"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpServerHttp {
+    pub name: str
+    pub url: str
+    pub headers: Vec<HttpHeader> = []
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `McpServerHttp`.
+pub fn McpServerHttp.new(move name: str, move url: str) -> McpServerHttp {
+    McpServerHttp { name, url }
+}
+
+/// SSE MCP server transport configuration (`type: "sse"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpServerSse {
+    pub name: str
+    pub url: str
+    pub headers: Vec<HttpHeader> = []
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `McpServerSse`.
+pub fn McpServerSse.new(move name: str, move url: str) -> McpServerSse {
+    McpServerSse { name, url }
+}
+
+/// Native MCP-over-ACP server declaration (`type: "acp"`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpServerAcp {
+    pub name: str
+    pub server_id: str
+    @std.Json(rename: "_meta", omit_empty: true)
+    pub meta: Option<Meta> = .None
+}
+
+/// Creates an `McpServerAcp`.
+pub fn McpServerAcp.new(move name: str, move server_id: str) -> McpServerAcp {
+    McpServerAcp { name, server_id }
+}
+
+/// MCP server connection configuration passed in `session/new`, `session/load`, and `session/resume`.
+///
+/// Wire format matches ACP v1:
+/// - `Http`: `{"type":"http", ...}`
+/// - `Sse`: `{"type":"sse", ...}`
+/// - `Acp`: `{"type":"acp", ...}`
+/// - `Stdio`: untagged `{ "name": ..., "command": ..., "args": [...], "env": [...] }` on encode;
+///   accepts omitted `"type"` or `"type": "stdio"` on decode.
+@derive(Eq, Show)
+pub enum McpServer {
+    Http { server: McpServerHttp }
+    Sse { server: McpServerSse }
+    Acp { server: McpServerAcp }
+    Stdio { server: McpServerStdio }
+}
+
+impl std.Json for McpServer {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Http(s) => put_tagged_object<McpServerHttp>("type", "http", s, mut out, mut at),
+            .Sse(s) => put_tagged_object<McpServerSse>("type", "sse", s, mut out, mut at),
+            .Acp(s) => put_tagged_object<McpServerAcp>("type", "acp", s, mut out, mut at),
+            .Stdio(s) => std.Json.to_json(s, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpServer fails { std.json.Bad } {
+        std.Json.from_json_at<McpServer>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> McpServer fails { std.json.Bad } {
+        let (start, end) = scan_object_bounds(bytes, mut at, depth, "acp.McpServer")?
+        let obj = bytes[start..end]
+        match read_object_tag_opt(obj, "type")? {
+            .None => .Stdio(std.json.decode_bytes<McpServerStdio>(obj)?),
+            .Some(tag) => {
+                if tag == "stdio" {
+                    return .Stdio(std.json.decode_bytes<McpServerStdio>(obj)?)
+                }
+                if tag == "http" {
+                    return .Http(std.json.decode_bytes<McpServerHttp>(obj)?)
+                }
+                if tag == "sse" {
+                    return .Sse(std.json.decode_bytes<McpServerSse>(obj)?)
+                }
+                if tag == "acp" {
+                    return .Acp(std.json.decode_bytes<McpServerAcp>(obj)?)
+                }
+                fail std.json.Bad {
+                    at: start,
+                    field: .Some("type"),
+                    expected: "stdio|http|sse|acp",
+                    found: .Str,
+                }
+            }
+        }
+    }
+    fn absent() -> McpServer fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "acp.McpServer", found: .Missing }
+    }
+}

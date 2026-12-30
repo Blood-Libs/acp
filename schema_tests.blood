@@ -1,0 +1,574 @@
+/// Wire-format JSON round-trip and compliance tests for all ACP v1 schema types.
+namespace acp
+
+priv fn json_round_trip<T: std.Json + std.Eq>(val: T) -> T fails { std.json.Bad } {
+    let encoded = std.json.encode<T>(val)
+    assert !has_embedded_newline(encoded)
+    std.json.decode<T>(encoded)?
+}
+
+// -----------------------------------------------------------------------------
+// ProtocolVersion, ErrorCode, Meta, RawJson
+// -----------------------------------------------------------------------------
+
+test "ProtocolVersion encodes as bare integer and rejects semver strings" {
+    assert std.json.encode<ProtocolVersion>(PROTOCOL_V0) == "0"
+    assert std.json.encode<ProtocolVersion>(PROTOCOL_V1) == "1"
+    assert std.json.decode<ProtocolVersion>("1")? == PROTOCOL_V1
+    assert std.json.decode<ProtocolVersion>("65535")? == ProtocolVersion.new(65535u16)
+
+    let str_ver = try std.json.decode<ProtocolVersion>("\"1.0.0\"")
+    assert str_ver is .Err(_)
+    let overflow = try std.json.decode<ProtocolVersion>("70000")
+    assert overflow is .Err(_)
+}
+
+test "ErrorCode and rpc_* builders match ACP v1 JSON-RPC error codes" {
+    let codes: [ErrorCode; 11] = [
+        .ParseError,
+        .InvalidRequest,
+        .MethodNotFound,
+        .InvalidParams,
+        .InternalError,
+        .RequestCancelled,
+        .AuthRequired,
+        .ResourceNotFound,
+        .QuotaExceeded,
+        .Overloaded,
+        .UnsupportedProtocolVersion,
+    ]
+    for c in codes {
+        let rt = json_round_trip<ErrorCode>(c)?
+        assert rt == c
+        assert ErrorCode.from_i32(c.to_i32()) == c
+        assert !c.default_message().is_empty()
+    }
+    let other = ErrorCode.from_i32(-32099i32)
+    assert other == .Other(-32099i32)
+    assert json_round_trip<ErrorCode>(other)? == other
+
+    let rnf = rpc_resource_not_found(.Some("file:///a.txt"))
+    assert rnf.code == ERR_RESOURCE_NOT_FOUND
+    assert rnf.data is .Some(d) && d == "{\"uri\":\"file:///a.txt\"}"
+
+    let snf = rpc_session_not_found("sess_42")
+    assert snf.code == ERR_RESOURCE_NOT_FOUND
+    assert snf.data is .Some(d) && d == "{\"sessionId\":\"sess_42\"}"
+
+    let upv = rpc_unsupported_protocol_version(2u16, [1u16])
+    assert upv.code == ERR_UNSUPPORTED_PROTOCOL_VERSION
+    assert upv.data is .Some(d) && d == "{\"requested\":2,\"supported\":[1]}"
+}
+
+test "Meta enforces JSON objects and compacts whitespace; RawJson preserves arbitrary JSON" {
+    let meta = Meta.parse("  { \"traceId\" : \"abc-1\" , \"n\" : 7 }  ")?
+    assert meta.as_str() == "{\"traceId\":\"abc-1\",\"n\":7}"
+    assert json_round_trip<Meta>(meta)? == meta
+
+    let non_obj = try Meta.parse("[1,2,3]")
+    assert non_obj is .Err(Error { kind: .InvalidMeta, .. })
+
+    let bad_json = try Meta.parse("{unquoted:1}")
+    assert bad_json is .Err(Error { kind: .InvalidMeta, .. })
+
+    let raw = RawJson.parse(" [ 1 , true , null , \"x\" ] ")?
+    assert raw.as_str() == "[1,true,null,\"x\"]"
+    assert json_round_trip<RawJson>(raw)? == raw
+}
+
+// -----------------------------------------------------------------------------
+// ContentBlock & Annotations
+// -----------------------------------------------------------------------------
+
+test "ContentBlock wire format matches ACP v1 tagged union" {
+    let meta = Meta.parse("{\"src\":\"test\"}")?
+    let ann = Annotations {
+        audience: .Some([.User, .Assistant]),
+        last_modified: .Some("2026-01-01T00:00:00Z"),
+        priority: .Some(0.8f64),
+        meta: .Some(meta.clone()),
+    }
+    let blocks: Vec<ContentBlock> = [
+        .Text(TextContent {
+            text: "Hello ACP",
+            annotations: .Some(move ann),
+            meta: .Some(meta),
+        }),
+        .Image(ImageContent {
+            data: "iVBORw0KGgo=",
+            mime_type: "image/png",
+            uri: .Some("file:///img.png"),
+            annotations: .None,
+            meta: .None,
+        }),
+        .Audio(AudioContent.new("UklGRg==", "audio/wav")),
+        .ResourceLink(ResourceLink {
+            name: "README.md",
+            uri: "file:///workspace/README.md",
+            description: .Some("Project documentation"),
+            mime_type: .Some("text/markdown"),
+            size: .Some(1024i64),
+            title: .Some("Readme"),
+            annotations: .None,
+            meta: .None,
+        }),
+        .Resource(EmbeddedResource.text("fn main() {}", "file:///main.blood")),
+        .Resource(EmbeddedResource.blob("AQID", "file:///bin.dat")),
+    ]
+    for i in 0..blocks.len() {
+        let wire = std.json.encode<ContentBlock>(blocks[i])
+        let decoded = std.json.decode<ContentBlock>(wire)?
+        assert decoded == blocks[i]
+    }
+
+    let text_wire = std.json.encode<ContentBlock>(ContentBlock.text("hi"))
+    assert text_wire == "{\"type\":\"text\",\"text\":\"hi\"}"
+
+    let link_wire = std.json.encode<ContentBlock>(ContentBlock.resource_link("doc", "https://example.com"))
+    assert link_wire == "{\"type\":\"resource_link\",\"name\":\"doc\",\"uri\":\"https://example.com\"}"
+
+    let emb_wire = std.json.encode<ContentBlock>(ContentBlock.embedded_text("hello", "file:///a"))
+    assert emb_wire == "{\"type\":\"resource\",\"resource\":{\"text\":\"hello\",\"uri\":\"file:///a\"}}"
+}
+
+// -----------------------------------------------------------------------------
+// Plan, ToolCall, ToolCallUpdate, McpServer
+// -----------------------------------------------------------------------------
+
+test "Plan, PlanUpdate, and PlanRemoved round-trip" {
+    let plan = Plan.new([
+        PlanEntry.new("Parse schema", .High, .Completed),
+        PlanEntry.new("Build transport", .Medium, .InProgress),
+        PlanEntry.new("Run model check", .Low, .Pending),
+    ])
+    assert json_round_trip<Plan>(plan)? == plan
+
+    let items_update = PlanUpdate {
+        plan: .Items(PlanItems {
+            plan_id: "plan_1",
+            entries: [PlanEntry.new("Ship SDK", .High, .Pending)],
+            meta: .None,
+        }),
+        meta: .None,
+    }
+    let items_wire = std.json.encode<PlanUpdate>(items_update)
+    assert std.json.decode<PlanUpdate>(items_wire)? == items_update
+
+    let md_update = PlanUpdate {
+        plan: .Markdown(PlanMarkdown {
+            plan_id: "plan_2",
+            content: "# Step 1\n- Done",
+            path: .Some("/ws/plan.md"),
+            meta: .None,
+        }),
+        meta: .None,
+    }
+    assert json_round_trip<PlanUpdate>(md_update)? == md_update
+
+    let removed = PlanRemoved { plan_id: "plan_1", meta: .None }
+    assert json_round_trip<PlanRemoved>(removed)? == removed
+}
+
+test "ToolCall omits defaults, maps unknown ToolKind to Other, and applies ToolCallUpdate" {
+    let minimal = ToolCall.new("tc_1", "Run tests")
+    let minimal_wire = std.json.encode<ToolCall>(minimal)
+    assert minimal_wire == "{\"toolCallId\":\"tc_1\",\"title\":\"Run tests\"}"
+    assert std.json.decode<ToolCall>(minimal_wire)? == minimal
+
+    // Unknown tool kind gracefully falls back to .Other per ACP forward-compat rules.
+    let unknown_kind = std.json.decode<ToolCall>(
+        "{\"toolCallId\":\"tc_2\",\"title\":\"Future\",\"kind\":\"teleport\"}",
+    )?
+    assert unknown_kind.kind == .Other
+    assert unknown_kind.status == .Pending
+
+    let raw_in = RawJson.parse("{\"cmd\":\"blood test\"}")?
+    let raw_out = RawJson.parse("{\"exit\":0}")?
+    let full = ToolCall {
+        tool_call_id: "tc_3",
+        title: "Edit file",
+        kind: .Edit,
+        status: .InProgress,
+        content: [
+            ToolCallContent.content(ContentBlock.text("Applied patch")),
+            ToolCallContent.diff(Diff.new("/src/main.blood", "let x = 2", .Some("let x = 1"))),
+            ToolCallContent.terminal("term_1"),
+            ToolCallContent.session("sub_sess_1"),
+        ],
+        locations: [ToolCallLocation.new("/src/main.blood", .Some(12u32))],
+        raw_input: .Some(raw_in),
+        raw_output: .Some(raw_out),
+        meta: .None,
+    }
+    assert json_round_trip<ToolCall>(full)? == full
+
+    // ToolCallUpdate flattens ToolCallUpdateFields onto top-level JSON object.
+    let update = ToolCallUpdate.new(
+        "tc_3",
+        ToolCallUpdateFields {
+            kind: .Some(.Execute),
+            status: .Some(.Completed),
+            title: .Some("Edited & verified"),
+            content: .Some([ToolCallContent.terminal("term_1")]),
+            locations: .None,
+            raw_input: .None,
+            raw_output: .None,
+        },
+    )
+    let upd_wire = std.json.encode<ToolCallUpdate>(update)
+    assert std.json.decode<ToolCallUpdate>(upd_wire)? == update
+
+    let tc = full.clone()
+    tc.apply_update(update.fields.clone())
+    assert tc.kind == .Execute
+    assert tc.status == .Completed
+    assert tc.title == "Edited & verified"
+
+    let constructed = ToolCall.from_update(update)?
+    assert constructed.tool_call_id == "tc_3"
+    assert constructed.title == "Edited & verified"
+    assert constructed.kind == .Execute
+    assert constructed.status == .Completed
+
+    let missing_title = try ToolCall.from_update(ToolCallUpdate.new("tc_x", ToolCallUpdateFields.new()))
+    assert missing_title is .Err(Error { kind: .InvalidState, .. })
+}
+
+test "McpServer encodes Stdio untagged and accepts both omitted and explicit stdio type" {
+    let stdio = McpServer.Stdio(McpServerStdio {
+        name: "fs",
+        command: "/usr/bin/mcp-fs",
+        args: ["--root", "/ws"],
+        env: [EnvVariable.new("LOG", "info")],
+        meta: .None,
+    })
+    let stdio_wire = std.json.encode<McpServer>(stdio)
+    assert stdio_wire == "{\"name\":\"fs\",\"command\":\"/usr/bin/mcp-fs\",\"args\":[\"--root\",\"/ws\"],\"env\":[{\"name\":\"LOG\",\"value\":\"info\"}]}"
+    assert std.json.decode<McpServer>(stdio_wire)? == stdio
+
+    let explicit_stdio = std.json.decode<McpServer>(
+        "{\"type\":\"stdio\",\"name\":\"fs\",\"command\":\"/usr/bin/mcp-fs\",\"args\":[\"--root\",\"/ws\"],\"env\":[{\"name\":\"LOG\",\"value\":\"info\"}]}",
+    )?
+    assert explicit_stdio == stdio
+
+    let http = McpServer.Http(McpServerHttp {
+        name: "remote",
+        url: "https://mcp.example.com",
+        headers: [HttpHeader.new("Authorization", "Bearer tok")],
+        meta: .None,
+    })
+    assert json_round_trip<McpServer>(http)? == http
+
+    let sse = McpServer.Sse(McpServerSse {
+        name: "events",
+        url: "https://sse.example.com",
+        headers: [],
+        meta: .None,
+    })
+    assert json_round_trip<McpServer>(sse)? == sse
+
+    let acp_srv = McpServer.Acp(McpServerAcp.new("proxied", "srv_99"))
+    assert json_round_trip<McpServer>(acp_srv)? == acp_srv
+}
+
+// -----------------------------------------------------------------------------
+// Initialize, Auth, Session Setup, Modes, Config Options, Prompt
+// -----------------------------------------------------------------------------
+
+test "InitializeRequest, InitializeResponse, and AuthMethod variants round-trip" {
+    let init_req = InitializeRequest {
+        protocol_version: PROTOCOL_V1,
+        client_capabilities: ClientCapabilities {
+            fs: FileSystemCapabilities { read_text_file: true, write_text_file: true, meta: .None },
+            terminal: true,
+            auth: AuthCapabilities { terminal: true, meta: .None },
+            meta: .None,
+        },
+        client_info: .Some(Implementation {
+            name: "blood-ide",
+            title: .Some("Blood IDE"),
+            version: "0.1.0",
+        }),
+        meta: .None,
+    }
+    assert json_round_trip<InitializeRequest>(init_req)? == init_req
+
+    let term_auth = AuthMethod.Terminal(AuthMethodTerminal {
+        id: "cli-login",
+        name: "CLI Login",
+        description: .Some("Authenticate via terminal"),
+        args: ["login", "--browser"],
+        env: [("NO_COLOR", "1"), ("LANG", "en_US.UTF-8")],
+        meta: .None,
+    })
+    let agent_auth = AuthMethod.agent("oauth", "OAuth Login", .Some("Agent-managed OAuth"))
+    let init_resp = InitializeResponse {
+        protocol_version: PROTOCOL_V1,
+        agent_capabilities: AgentCapabilities {
+            load_session: true,
+            prompt_capabilities: PromptCapabilities {
+                image: true,
+                audio: false,
+                embedded_context: true,
+                meta: .None,
+            },
+            mcp_capabilities: McpCapabilities { http: true, sse: true, acp: .Some(false), meta: .None },
+            session_capabilities: SessionCapabilities {
+                list: .Some(CapabilityFlag {}),
+                resume: .Some(CapabilityFlag {}),
+                close: .Some(CapabilityFlag {}),
+                delete: .Some(CapabilityFlag {}),
+                meta: .None,
+            },
+            auth: AgentAuthCapabilities {
+                logout: .Some(CapabilityFlag {}),
+                status: .Some(CapabilityFlag {}),
+                meta: .None,
+            },
+            meta: .None,
+        },
+        auth_methods: [agent_auth.clone(), move term_auth],
+        agent_info: .Some(Implementation.new("blood-agent", "0.1.0")),
+        meta: .None,
+    }
+    assert json_round_trip<InitializeResponse>(init_resp)? == init_resp
+
+    // Untagged AuthMethod.Agent wire format and explicit "type": "agent" both decode to Agent.
+    let agent_wire = std.json.encode<AuthMethod>(agent_auth)
+    assert std.json.decode<AuthMethod>(agent_wire)? == agent_auth
+    let explicit_agent = std.json.decode<AuthMethod>(
+        "{\"type\":\"agent\",\"id\":\"oauth\",\"name\":\"OAuth Login\",\"description\":\"Agent-managed OAuth\"}",
+    )?
+    assert explicit_agent == agent_auth
+
+    // Malformed "type": "terminal" (missing required id) must NOT silently fall back to Agent.
+    let bad_term = try std.json.decode<AuthMethod>("{\"type\":\"terminal\",\"name\":\"broken\"}")
+    assert bad_term is .Err(_)
+}
+
+test "SessionConfigOption and SetSessionConfigOptionRequest cover select, grouped, and boolean" {
+    let opt_select = SessionConfigOption {
+        id: "model",
+        name: "Model",
+        description: .Some("Select LLM"),
+        category: .Some("model"),
+        kind: .Select(SessionConfigSelect {
+            current_value: "fast",
+            options: .Ungrouped([
+                SessionConfigSelectOption { value: "fast", name: "Fast", description: .None, meta: .None },
+                SessionConfigSelectOption { value: "deep", name: "Deep", description: .Some("Slow"), meta: .None },
+            ]),
+        }),
+        meta: .None,
+    }
+    assert json_round_trip<SessionConfigOption>(opt_select)? == opt_select
+
+    let opt_grouped = SessionConfigOption {
+        id: "profile",
+        name: "Profile",
+        description: .None,
+        category: .None,
+        kind: .Select(SessionConfigSelect {
+            current_value: "g1",
+            options: .Grouped([
+                SessionConfigSelectGroup {
+                    group: "tier1",
+                    name: "Tier 1",
+                    options: [
+                        SessionConfigSelectOption { value: "g1", name: "G1", description: .None, meta: .None },
+                    ],
+                    meta: .None,
+                },
+            ]),
+        }),
+        meta: .None,
+    }
+    assert json_round_trip<SessionConfigOption>(opt_grouped)? == opt_grouped
+
+    let opt_bool = SessionConfigOption {
+        id: "auto_approve",
+        name: "Auto Approve",
+        description: .None,
+        category: .None,
+        kind: .Boolean(SessionConfigBoolean { current_value: true }),
+        meta: .None,
+    }
+    assert json_round_trip<SessionConfigOption>(opt_bool)? == opt_bool
+
+    let set_val = SetSessionConfigOptionRequest {
+        session_id: "sess_1",
+        config_id: "model",
+        value: .ValueId("deep"),
+        meta: .None,
+    }
+    assert json_round_trip<SetSessionConfigOptionRequest>(set_val)? == set_val
+
+    let set_bool = SetSessionConfigOptionRequest {
+        session_id: "sess_1",
+        config_id: "auto_approve",
+        value: .Boolean(false),
+        meta: .None,
+    }
+    assert json_round_trip<SetSessionConfigOptionRequest>(set_bool)? == set_bool
+}
+
+test "StopReason covers all 5 ACP v1 values and rejects unknown values" {
+    let reasons: [StopReason; 5] = [
+        .EndTurn,
+        .MaxTokens,
+        .MaxTurnRequests,
+        .Refusal,
+        .Cancelled,
+    ]
+    for r in reasons {
+        assert json_round_trip<StopReason>(r)? == r
+    }
+    let bad = try std.json.decode<StopReason>("\"error\"")
+    assert bad is .Err(_)
+}
+
+// -----------------------------------------------------------------------------
+// SessionUpdate, Permission, FS, Terminal, and Default-on-Null Responses
+// -----------------------------------------------------------------------------
+
+test "SessionNotification covers all SessionUpdate variants including FieldPatch" {
+    let updates: Vec<SessionUpdate> = [
+        .UserMessageChunk(ContentChunk.text("user asks")),
+        .AgentMessageChunk(ContentChunk.text("agent answers")),
+        .AgentThoughtChunk(ContentChunk.text("reasoning...")),
+        .ToolCall(ToolCall.new("tc_1", "Read file")),
+        .ToolCallUpdate(ToolCallUpdate.new(
+            "tc_1",
+            ToolCallUpdateFields {
+                kind: .None,
+                status: .Some(.Completed),
+                title: .None,
+                content: .None,
+                locations: .None,
+                raw_input: .None,
+                raw_output: .None,
+            },
+        )),
+        .Plan(Plan.new([PlanEntry.new("Step 1", .High, .InProgress)])),
+        .PlanUpdate(PlanUpdate {
+            plan: .Markdown(PlanMarkdown { plan_id: "p1", content: "- item", path: .None, meta: .None }),
+            meta: .None,
+        }),
+        .PlanRemoved(PlanRemoved { plan_id: "p1", meta: .None }),
+        .AvailableCommandsUpdate(AvailableCommandsUpdate {
+            available_commands: [
+                AvailableCommand {
+                    name: "test",
+                    description: "Run tests",
+                    input: .Some(.Unstructured(UnstructuredCommandInput { hint: "<filter>" })),
+                    meta: .None,
+                },
+            ],
+            meta: .None,
+        }),
+        .CurrentModeUpdate(CurrentModeUpdate { current_mode_id: "code", meta: .None }),
+        .ConfigOptionUpdate(ConfigOptionUpdate { config_options: [], meta: .None }),
+        .SessionInfoUpdate(SessionInfoUpdate {
+            title: .Set("Refactor ACP"),
+            updated_at: .Clear,
+            meta: .None,
+        }),
+        .UsageUpdate(UsageUpdate {
+            used: 4096u64,
+            size: 128_000u64,
+            cost: .Some(Cost { amount: 0.0125f64, currency: "USD" }),
+            meta: .None,
+        }),
+    ]
+    for i in 0..updates.len() {
+        let note = SessionNotification.new("sess_99", updates[i].clone())
+        assert json_round_trip<SessionNotification>(note)? == note
+    }
+
+    // Verify FieldPatch tri-state: omitted => Unchanged, null => Clear, string => Set.
+    let info_unchanged = std.json.decode<SessionInfoUpdate>("{}")?
+    assert info_unchanged.title is .Unchanged
+    assert info_unchanged.updated_at is .Unchanged
+
+    let info_clear = std.json.decode<SessionInfoUpdate>("{\"title\":null,\"updatedAt\":\"2026-02-01T00:00:00Z\"}")?
+    assert info_clear.title is .Clear
+    assert info_clear.updated_at is .Set(t) && t == "2026-02-01T00:00:00Z"
+}
+
+test "RequestPermissionRequest and RequestPermissionOutcome wire format" {
+    let req = RequestPermissionRequest.new(
+        "sess_1",
+        ToolCallUpdate.new("tc_rm", ToolCallUpdateFields.new()),
+        [
+            PermissionOption.new("allow_once", "Allow once", .AllowOnce),
+            PermissionOption.new("reject_once", "Reject", .RejectOnce),
+        ],
+    )
+    assert json_round_trip<RequestPermissionRequest>(req)? == req
+
+    let sel = RequestPermissionResponse.selected("allow_once")
+    let sel_wire = std.json.encode<RequestPermissionResponse>(sel)
+    assert sel_wire == "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}"
+    assert std.json.decode<RequestPermissionResponse>(sel_wire)? == sel
+
+    let can = RequestPermissionResponse.cancelled()
+    let can_wire = std.json.encode<RequestPermissionResponse>(can)
+    assert can_wire == "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+    assert std.json.decode<RequestPermissionResponse>(can_wire)? == can
+}
+
+test "FS, Terminal, and default-on-null JSON-RPC responses decode properly" {
+    let rreq = ReadTextFileRequest {
+        session_id: "sess_1",
+        path: "/ws/lib.blood",
+        line: .Some(10u32),
+        limit: .Some(50u32),
+        meta: .None,
+    }
+    assert json_round_trip<ReadTextFileRequest>(rreq)? == rreq
+    assert json_round_trip<ReadTextFileResponse>(ReadTextFileResponse.new("hello\n"))?
+        == ReadTextFileResponse.new("hello\n")
+
+    let wreq = WriteTextFileRequest.new("sess_1", "/ws/out.txt", "data")
+    assert json_round_trip<WriteTextFileRequest>(wreq)? == wreq
+
+    let creq = CreateTerminalRequest {
+        session_id: "sess_1",
+        command: "blood",
+        args: ["test", "--engine", "vm"],
+        env: [EnvVariable.new("CI", "1")],
+        cwd: .Some("/ws"),
+        output_byte_limit: .Some(65_536u64),
+        meta: .None,
+    }
+    assert json_round_trip<CreateTerminalRequest>(creq)? == creq
+    assert json_round_trip<CreateTerminalResponse>(CreateTerminalResponse.new("term_1"))?
+        == CreateTerminalResponse.new("term_1")
+
+    let out_resp = TerminalOutputResponse {
+        output: "ok: 10 passed\n",
+        truncated: false,
+        exit_status: .Some(TerminalExitStatus.code(0u32)),
+        meta: .None,
+    }
+    assert json_round_trip<TerminalOutputResponse>(out_resp)? == out_resp
+
+    let wait_resp = WaitForTerminalExitResponse.from_status(TerminalExitStatus.signaled("SIGTERM"))
+    assert json_round_trip<WaitForTerminalExitResponse>(wait_resp)? == wait_resp
+    assert wait_resp.to_status().signal == .Some("SIGTERM")
+
+    // Verify ACP `default_on_null!` compatibility across empty/optional-field responses.
+    let null_bytes = "null"
+    assert decode_agent_response(METHOD_AUTHENTICATE, null_bytes)? is .Authenticate(_)
+    assert decode_agent_response(METHOD_LOGOUT, null_bytes)? is .Logout(_)
+    assert decode_agent_response(METHOD_SESSION_LOAD, null_bytes)? is .LoadSession(_)
+    assert decode_agent_response(METHOD_SESSION_RESUME, null_bytes)? is .ResumeSession(_)
+    assert decode_agent_response(METHOD_SESSION_CLOSE, null_bytes)? is .CloseSession(_)
+    assert decode_agent_response(METHOD_SESSION_DELETE, null_bytes)? is .DeleteSession(_)
+    assert decode_agent_response(METHOD_SESSION_SET_MODE, null_bytes)? is .SetSessionMode(_)
+    assert decode_agent_response(METHOD_SESSION_SET_TITLE, null_bytes)? is .SetSessionTitle(_)
+    assert decode_client_response(METHOD_FS_WRITE_TEXT_FILE, null_bytes)? is .WriteTextFile(_)
+    assert decode_client_response(METHOD_TERMINAL_KILL, null_bytes)? is .KillTerminal(_)
+    assert decode_client_response(METHOD_TERMINAL_RELEASE, null_bytes)? is .ReleaseTerminal(_)
+    assert decode_client_response(METHOD_TERMINAL_WAIT_FOR_EXIT, null_bytes)? is .WaitForTerminalExit(_)
+}

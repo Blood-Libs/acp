@@ -1,0 +1,630 @@
+/// Formal finite-state model verification, SUT conformance, and property tests using `pkg/verify`.
+namespace acp
+
+// -----------------------------------------------------------------------------
+// 1. Finite-State ACP Session Protocol Model + Exhaustive BFS + Live SUT Conformance
+// -----------------------------------------------------------------------------
+
+/// Abstract state of an ACP Client <-> Agent session pair.
+///
+/// - `phase`: 0 = Uninitialized, 1 = Initializing, 2 = Ready
+/// - `has_session`: whether `"s1"` is open
+/// - `prompt_active`: whether `"s1"` has an in-flight `session/prompt`
+/// - `pending_perms`: number of pending `session/request_permission` callbacks (0..=2)
+/// - `cancel_sent`: whether `session/cancel` was sent for the current active prompt
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct AcpModelState {
+    priv phase: u8
+    priv has_session: bool
+    priv prompt_active: bool
+    priv pending_perms: u8
+    priv cancel_sent: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum AcpAction {
+    StartInit
+    AcceptInit
+    RejectInit
+    NewSession
+    StartPrompt
+    RequestPermission
+    ReplyPermissionAllow
+    CancelSession
+    FinishPrompt
+    CloseSession
+}
+
+@derive(Copy)
+priv struct AcpProtocolModel {}
+
+impl verify.Named<AcpAction> for AcpProtocolModel {
+    fn action_name(_m: Self, a: AcpAction) -> str {
+        match a {
+            .StartInit => "initialize(send)",
+            .AcceptInit => "initialize(accept)",
+            .RejectInit => "initialize(reject)",
+            .NewSession => "session/new",
+            .StartPrompt => "session/prompt",
+            .RequestPermission => "session/request_permission",
+            .ReplyPermissionAllow => "reply_permission(allow)",
+            .CancelSession => "session/cancel",
+            .FinishPrompt => "reply_prompt",
+            .CloseSession => "session/close",
+        }
+    }
+}
+
+impl verify.Model<AcpModelState, AcpAction> for AcpProtocolModel {
+    fn init(_m: Self, mut out: Vec<AcpModelState>) {
+        out.push(AcpModelState {
+            phase: 0u8,
+            has_session: false,
+            prompt_active: false,
+            pending_perms: 0u8,
+            cancel_sent: false,
+        })
+    }
+
+    fn actions(_m: Self, s: AcpModelState, mut out: Vec<AcpAction>) {
+        if s.phase == 0u8 {
+            out.push(.StartInit)
+            return
+        }
+        if s.phase == 1u8 {
+            out.push(.AcceptInit)
+            out.push(.RejectInit)
+            return
+        }
+        if !s.has_session {
+            out.push(.NewSession)
+            return
+        }
+        if !s.prompt_active {
+            out.push(.StartPrompt)
+            out.push(.CloseSession)
+            return
+        }
+        // Prompt turn is active: agent may request up to 2 concurrent permissions,
+        // client may approve a pending permission or cancel the session, and agent
+        // may finish the prompt once all pending permissions are settled.
+        if s.pending_perms < 2u8 && !s.cancel_sent {
+            out.push(.RequestPermission)
+        }
+        if s.pending_perms > 0u8 {
+            out.push(.ReplyPermissionAllow)
+        }
+        if !s.cancel_sent {
+            out.push(.CancelSession)
+        }
+        if s.pending_perms == 0u8 {
+            out.push(.FinishPrompt)
+        }
+    }
+
+    fn step(_m: Self, s: AcpModelState, a: AcpAction) -> Option<AcpModelState> {
+        match a {
+            .StartInit => {
+                if s.phase != 0u8 {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: 1u8,
+                    has_session: false,
+                    prompt_active: false,
+                    pending_perms: 0u8,
+                    cancel_sent: false,
+                })
+            }
+            .AcceptInit => {
+                if s.phase != 1u8 {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: 2u8,
+                    has_session: false,
+                    prompt_active: false,
+                    pending_perms: 0u8,
+                    cancel_sent: false,
+                })
+            }
+            .RejectInit => {
+                if s.phase != 1u8 {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: 0u8,
+                    has_session: false,
+                    prompt_active: false,
+                    pending_perms: 0u8,
+                    cancel_sent: false,
+                })
+            }
+            .NewSession => {
+                if s.phase != 2u8 || s.has_session {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: 2u8,
+                    has_session: true,
+                    prompt_active: false,
+                    pending_perms: 0u8,
+                    cancel_sent: false,
+                })
+            }
+            .StartPrompt => {
+                if s.phase != 2u8 || !s.has_session || s.prompt_active {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: 2u8,
+                    has_session: true,
+                    prompt_active: true,
+                    pending_perms: 0u8,
+                    cancel_sent: false,
+                })
+            }
+            .RequestPermission => {
+                if !s.prompt_active || s.pending_perms >= 2u8 || s.cancel_sent {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: s.phase,
+                    has_session: s.has_session,
+                    prompt_active: true,
+                    pending_perms: s.pending_perms + 1u8,
+                    cancel_sent: false,
+                })
+            }
+            .ReplyPermissionAllow => {
+                if !s.prompt_active || s.pending_perms == 0u8 {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: s.phase,
+                    has_session: s.has_session,
+                    prompt_active: true,
+                    pending_perms: s.pending_perms - 1u8,
+                    cancel_sent: s.cancel_sent,
+                })
+            }
+            .CancelSession => {
+                if !s.prompt_active || s.cancel_sent {
+                    return .None
+                }
+                // ACP invariant: `session/cancel` atomically clears all pending permissions.
+                .Some(AcpModelState {
+                    phase: s.phase,
+                    has_session: s.has_session,
+                    prompt_active: true,
+                    pending_perms: 0u8,
+                    cancel_sent: true,
+                })
+            }
+            .FinishPrompt => {
+                if !s.prompt_active || s.pending_perms > 0u8 {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: s.phase,
+                    has_session: true,
+                    prompt_active: false,
+                    pending_perms: 0u8,
+                    cancel_sent: false,
+                })
+            }
+            .CloseSession => {
+                if s.phase != 2u8 || !s.has_session || s.prompt_active {
+                    return .None
+                }
+                .Some(AcpModelState {
+                    phase: 2u8,
+                    has_session: false,
+                    prompt_active: false,
+                    pending_perms: 0u8,
+                    cancel_sent: false,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: AcpModelState, mut broken: Vec<verify.FailureId>) {
+        if s.has_session && s.phase != 2u8 {
+            broken.push(verify.FailureId.invariant("session", .Custom("session-before-ready")))
+        }
+        if s.prompt_active && !s.has_session {
+            broken.push(verify.FailureId.invariant("prompt", .Custom("prompt-without-session")))
+        }
+        if s.pending_perms > 0u8 && !s.prompt_active {
+            broken.push(verify.FailureId.invariant("permission", .Custom("permission-without-prompt")))
+        }
+        if s.cancel_sent && !s.prompt_active {
+            broken.push(verify.FailureId.invariant("cancel", .Custom("cancel-flag-leaked")))
+        }
+        if s.cancel_sent && s.pending_perms > 0u8 {
+            broken.push(verify.FailureId.invariant("cancel", .Custom("pending-permission-after-cancel")))
+        }
+    }
+}
+
+/// Live SUT driving real `ClientSession` + `AgentSession` over direct JSON-RPC frames.
+priv struct AcpLiveSut {
+    priv client: ClientSession
+    priv agent: AgentSession
+    priv pending_init_call: Option<CallId>
+    priv active_agent_prompt: Option<CallId>
+    priv pending_client_perms: Vec<CallId>
+    priv next_tc_num: u64
+}
+
+priv fn make_sut_client() -> ClientSession {
+    let config = ClientSession.Config.new("sut-client", "0.1.0")
+    ClientSession {
+        config,
+        phase: .Uninitialized,
+        correlator: correlator_new(16u64),
+        sessions: [],
+        pending_ops: [],
+        outbound: [],
+    }
+}
+
+priv fn make_sut_agent() -> AgentSession {
+    let config = AgentSession.Config {
+        agent_info: Implementation.new("sut-agent", "0.1.0"),
+        capabilities: AgentCapabilities {
+            load_session: false,
+            prompt_capabilities: PromptCapabilities {},
+            mcp_capabilities: McpCapabilities {},
+            session_capabilities: SessionCapabilities {
+                list: .None,
+                resume: .None,
+                close: .Some(CapabilityFlag {}),
+                delete: .None,
+                meta: .None,
+            },
+            auth: AgentAuthCapabilities {},
+            meta: .None,
+        },
+        auth_methods: [],
+        supported_versions: [PROTOCOL_V1],
+        require_auth: false,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_in_flight: 16u64,
+    }
+    AgentSession {
+        config,
+        phase: .Uninitialized,
+        authenticated: true,
+        correlator: correlator_new(16u64),
+        sessions: [],
+        pending_setups: [],
+        pending_modes: [],
+        outbound: [],
+    }
+}
+
+priv fn new_live_sut() -> AcpLiveSut {
+    AcpLiveSut {
+        client: make_sut_client(),
+        agent: make_sut_agent(),
+        pending_init_call: .None,
+        active_agent_prompt: .None,
+        pending_client_perms: [],
+        next_tc_num: 1u64,
+    }
+}
+
+priv fn pump_client_to_agent(mut sut: AcpLiveSut) -> Vec<AgentEvent> {
+    let events: Vec<AgentEvent> = []
+    let frames = sut.client.take_outbound()
+    for f in move frames {
+        if sut.agent.feed(f.bytes.view_of()) is .Some(ev) {
+            events.push(move ev)
+        }
+    }
+    events
+}
+
+priv fn pump_agent_to_client(mut sut: AcpLiveSut) -> Vec<ClientEvent> {
+    let events: Vec<ClientEvent> = []
+    let frames = sut.agent.take_outbound()
+    for f in move frames {
+        if sut.client.feed(f.bytes.view_of()) is .Some(ev) {
+            events.push(move ev)
+        }
+    }
+    events
+}
+
+impl verify.Sut<AcpModelState, AcpAction> for AcpLiveSut {
+    fn reset(mut sut: Self) {
+        sut.client = make_sut_client()
+        sut.agent = make_sut_agent()
+        sut.pending_init_call = .None
+        sut.active_agent_prompt = .None
+        sut.pending_client_perms = []
+        sut.next_tc_num = 1u64
+    }
+
+    fn apply(mut sut: Self, a: AcpAction) fails { verify.Refused } {
+        match a {
+            .StartInit => {
+                let _ = sut.client.initialize() catch { Error { .. } => fail verify.Refused {} }
+                let aev = pump_client_to_agent(mut sut)
+                if aev.len() != 1u64 {
+                    fail verify.Refused {}
+                }
+                match aev[0] {
+                    .Initialize { call, .. } => {
+                        sut.pending_init_call = .Some(call)
+                    }
+                    _ => fail verify.Refused {},
+                }
+            }
+            .AcceptInit => {
+                let .Some(call) = sut.pending_init_call else {
+                    fail verify.Refused {}
+                }
+                if sut.agent.reply_initialize_default(call) != .Queued {
+                    fail verify.Refused {}
+                }
+                sut.pending_init_call = .None
+                let cev = pump_agent_to_client(mut sut)
+                if cev.len() != 1u64 || !(cev[0] is .Initialized { .. }) {
+                    fail verify.Refused {}
+                }
+            }
+            .RejectInit => {
+                let .Some(call) = sut.pending_init_call else {
+                    fail verify.Refused {}
+                }
+                if sut.agent.reply_error(call, rpc_unsupported_protocol_version(2u16, [1u16])) != .Queued {
+                    fail verify.Refused {}
+                }
+                sut.pending_init_call = .None
+                let cev = pump_agent_to_client(mut sut)
+                if cev.len() != 1u64 || !(cev[0] is .ResponseError { .. }) {
+                    fail verify.Refused {}
+                }
+            }
+            .NewSession => {
+                let _ = sut.client.new_session(NewSessionRequest.new("/ws")) catch { Error { .. } => fail verify.Refused {} }
+                let aev = pump_client_to_agent(mut sut)
+                if aev.len() != 1u64 {
+                    fail verify.Refused {}
+                }
+                match aev[0] {
+                    .NewSession { call, .. } => {
+                        if sut.agent.reply_new_session(call, NewSessionResponse.new("s1")) != .Queued {
+                            fail verify.Refused {}
+                        }
+                    }
+                    _ => fail verify.Refused {},
+                }
+                let cev = pump_agent_to_client(mut sut)
+                if cev.len() != 1u64 || !(cev[0] is .AgentResponse { response: .NewSession(_), .. }) {
+                    fail verify.Refused {}
+                }
+            }
+            .StartPrompt => {
+                let _ = sut.client.prompt(PromptRequest.text("s1", "go")) catch { Error { .. } => fail verify.Refused {} }
+                let aev = pump_client_to_agent(mut sut)
+                if aev.len() != 1u64 {
+                    fail verify.Refused {}
+                }
+                match aev[0] {
+                    .Prompt { call, .. } => {
+                        sut.active_agent_prompt = .Some(call)
+                    }
+                    _ => fail verify.Refused {},
+                }
+            }
+            .RequestPermission => {
+                let tc_id = "tc_${sut.next_tc_num}"
+                sut.next_tc_num += 1u64
+                let req = RequestPermissionRequest.new(
+                    "s1",
+                    ToolCallUpdate.new(move tc_id, ToolCallUpdateFields.new()),
+                    [PermissionOption.new("allow", "Allow", .AllowOnce)],
+                )
+                let _ = sut.agent.request_permission(move req) catch { Error { .. } => fail verify.Refused {} }
+                let cev = pump_agent_to_client(mut sut)
+                if cev.len() != 1u64 {
+                    fail verify.Refused {}
+                }
+                match cev[0] {
+                    .RequestPermission { call, .. } => {
+                        sut.pending_client_perms.push(call)
+                    }
+                    _ => fail verify.Refused {},
+                }
+            }
+            .ReplyPermissionAllow => {
+                let call = sut.pending_client_perms.pop() catch { std.NotFound { .. } => fail verify.Refused {} }
+                if sut.client.reply_permission(call, RequestPermissionResponse.selected("allow")) != .Queued {
+                    fail verify.Refused {}
+                }
+                let aev = pump_client_to_agent(mut sut)
+                if aev.len() != 1u64 || !(aev[0] is .ClientResponse { response: .RequestPermission(_), .. }) {
+                    fail verify.Refused {}
+                }
+            }
+            .CancelSession => {
+                let _ = sut.client.cancel_session("s1") catch { Error { .. } => fail verify.Refused {} }
+                sut.pending_client_perms = []
+                let aev = pump_client_to_agent(mut sut)
+                if aev.is_empty() || !(aev[0] is .SessionCancelled { .. }) {
+                    fail verify.Refused {}
+                }
+            }
+            .FinishPrompt => {
+                let .Some(pcall) = sut.active_agent_prompt else {
+                    fail verify.Refused {}
+                }
+                let stop = if sut.agent.is_session_cancelled("s1") {
+                    StopReason.Cancelled
+                } else {
+                    StopReason.EndTurn
+                }
+                if sut.agent.reply_prompt(pcall, PromptResponse.new(stop)) != .Queued {
+                    fail verify.Refused {}
+                }
+                sut.active_agent_prompt = .None
+                let cev = pump_agent_to_client(mut sut)
+                if cev.len() != 1u64 || !(cev[0] is .AgentResponse { response: .Prompt(_), .. }) {
+                    fail verify.Refused {}
+                }
+            }
+            .CloseSession => {
+                let _ = sut.client.close_session(CloseSessionRequest { session_id: "s1", meta: .None }) catch { Error { .. } => fail verify.Refused {} }
+                let aev = pump_client_to_agent(mut sut)
+                if aev.len() != 1u64 {
+                    fail verify.Refused {}
+                }
+                match aev[0] {
+                    .CloseSession { call, .. } => {
+                        if sut.agent.reply_close_session(call) != .Queued {
+                            fail verify.Refused {}
+                        }
+                    }
+                    _ => fail verify.Refused {},
+                }
+                let cev = pump_agent_to_client(mut sut)
+                if cev.len() != 1u64 || !(cev[0] is .AgentResponse { response: .CloseSession(_), .. }) {
+                    fail verify.Refused {}
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> AcpModelState {
+        let phase = if sut.client.is_ready() && sut.agent.is_ready() {
+            2u8
+        } else if sut.client.phase() is .Initializing { .. } && sut.agent.phase() is .Initializing { .. } {
+            1u8
+        } else {
+            0u8
+        }
+        let has_session = sut.client.has_session("s1") && sut.agent.has_session("s1")
+        let prompt_active = sut.client.has_active_prompt("s1") && sut.agent.has_active_prompt("s1")
+        let pending_perms = sut.client.pending_permission_count("s1").to_u8()
+        let cancel_sent = sut.agent.is_session_cancelled("s1")
+        AcpModelState {
+            phase,
+            has_session,
+            prompt_active,
+            pending_perms,
+            cancel_sent,
+        }
+    }
+}
+
+test "verify.spec exhaustive BFS & live ClientSession/AgentSession conformance" {
+    let sp = verify.spec<AcpProtocolModel, AcpModelState, AcpAction>(AcpProtocolModel {})
+    let space = sp.explore(.{ name: "acp_protocol_fsm", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 8u64
+
+    let sut = new_live_sut()
+    sp.conform(space, mut sut, .{ name: "acp_live_sut" })
+}
+
+// -----------------------------------------------------------------------------
+// 2. Randomized Property Tests (`verify.property`)
+// -----------------------------------------------------------------------------
+
+test "verify.property: LineFramer round-trips arbitrary NDJSON lines under arbitrary chunk splits" {
+    verify.property(seed: 2026u64, trials: 120u64) { mut t =>
+        let line_count = t.uint_span(1u64, 6u64)
+        let expected: Vec<str> = []
+        let stream = std.bytes.Bytes.new()
+        for _ in 0..line_count {
+            let len = t.uint_span(1u64, 24u64)
+            let line = std.bytes.Bytes.with_capacity(len)
+            for _ in 0..len {
+                // Printable ASCII without CR/LF.
+                let ch = (t.uint_span(33u64, 126u64)).to_u8()
+                line.push_byte(ch)
+            }
+            let text = line.to_str() catch { std.Malformed { .. } => return false }
+            expected.push(move text)
+            stream.push_bytes(line.view_of())
+            if t.bool() {
+                stream.push_byte('\r')
+            }
+            stream.push_byte('\n')
+        }
+
+        let framer = LineFramer.new(64u64) catch { Error { .. } => return false }
+        let out = std.bytes.Bytes.new()
+        let got: Vec<str> = []
+        let raw = stream.view_of()
+        let offset = 0u64
+        while offset < raw.len() {
+            let step_len = t.uint_span(1u64, 9u64)
+            let end = if raw.len() - offset < step_len { raw.len() } else { offset + step_len }
+            let pos = offset
+            while pos < end {
+                match framer.feed(raw[pos..end], mut out) {
+                    .Line(consumed) => {
+                        let s = out.to_str() catch { std.Malformed { .. } => return false }
+                        got.push(move s)
+                        pos += consumed
+                    }
+                    .TooLong(_) => return false,
+                    .NeedMore => { pos = end }
+                }
+            }
+            offset = end
+        }
+        if !(framer.finish_into(mut out) is .Empty) {
+            return false
+        }
+        got == expected
+    }
+}
+
+test "verify.property: RequestCorrelator preserves unique CallIds and settles out-of-order replies" {
+    verify.property(seed: 9001u64, trials: 100u64) { mut t =>
+        let n = t.uint_span(1u64, 12u64)
+        let corr = correlator_new(16u64)
+        let ids: Vec<jsonrpc.Id> = []
+        let calls: Vec<CallId> = []
+        for _ in 0..n {
+            let rpc_id = correlator_alloc_rpc_id(mut corr)
+            let call = correlator_register_outbound(mut corr, rpc_id.clone(), "session/list", .None) catch { Error { .. } => return false }
+            // Ensure uniqueness of allocated CallId and jsonrpc.Id.
+            for j in 0..calls.len() {
+                if calls[j] == call || ids[j] == rpc_id {
+                    return false
+                }
+            }
+            ids.push(move rpc_id)
+            calls.push(call)
+        }
+        if corr.outbound.len() != n {
+            return false
+        }
+        // Settle responses in pseudo-random order by popping random indices from `ids`.
+        while !ids.is_empty() {
+            let pick = t.pick(ids.len())
+            let id = vec_swap_remove<jsonrpc.Id>(mut ids, pick)
+            let want_call = vec_swap_remove<CallId>(mut calls, pick)
+            match (move id, want_call) {
+                (.Some(rid), .Some(wc)) => {
+                    match correlator_take_outbound_by_rpc_id(mut corr, rid) {
+                        .Some(pending) => {
+                            if pending.call != wc {
+                                return false
+                            }
+                        }
+                        .None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        corr.outbound.is_empty()
+    }
+}
