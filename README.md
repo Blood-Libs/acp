@@ -114,7 +114,7 @@ The following `rust-sdk` / experimental items are intentionally outside the pure
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `agent-client-protocol-schema` 1.26.1 + `serde_json` using identical fixtures, identical FNV-1a 64-bit output checksums (`1982380804412112049`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `agent-client-protocol-schema` 1.26.1 + `serde_json` using identical fixtures, identical FNV-1a 64-bit output checksums (`1982380804412112049`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Decode 600 ACP v1 JSON-RPC NDJSON frames (157 KiB: `initialize`, `session/new`, `session/prompt`, `session/update`, `fs/read_text_file`, `request_permission`), re-encode, and verify typed roundtrip.
 
