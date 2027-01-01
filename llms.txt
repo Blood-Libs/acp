@@ -1,0 +1,36 @@
+# acp (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) sans-I/O Agent Client Protocol (ACP v1) SDK with BFS model checking
+
+- Version: v0.2.0
+- Package name: acp
+- Install: `blood pkg add github:Blood-Libs/acp@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/acp
+- Docs: https://blood-libs.github.io/acp/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.867 ms vs Rust 1.569 ms (1.81x Rust/Blood)
+- WASM32: Blood 1.464 ms vs Rust 2.321 ms
+- Native ELF: Blood 1156.5 KiB vs Rust 1434.4 KiB (-19%)
+- Peak RSS: Blood 3020 KiB vs Rust 3300 KiB (-8%)
+
+## Modules (15 source files, 9644 LOC, 30 pub fn)
+- `content.blood` (280 LOC, 0 pub fn, 11 pub types)
+- `correlator.blood` (341 LOC, 0 pub fn, 4 pub types)
+- `error.blood` (267 LOC, 13 pub fn, 16 pub types)
+- `frame.blood` (205 LOC, 3 pub fn, 3 pub types)
+- `mcp.blood` (156 LOC, 0 pub fn, 7 pub types)
+- `meta.blood` (339 LOC, 0 pub fn, 2 pub types)
+- `methods.blood` (81 LOC, 2 pub fn, 30 pub types)
+- `plan.blood` (141 LOC, 0 pub fn, 10 pub types)
+- `schema_agent.blood` (1103 LOC, 0 pub fn, 60 pub types)
+- `schema_client.blood` (720 LOC, 0 pub fn, 36 pub types)
+- `session_agent.blood` (1112 LOC, 0 pub fn, 4 pub types)
+- `session_client.blood` (1003 LOC, 0 pub fn, 4 pub types)
+- `tool_call.blood` (407 LOC, 0 pub fn, 11 pub types)
+- `transport.blood` (467 LOC, 0 pub fn, 4 pub types)
+- `wire.blood` (610 LOC, 12 pub fn, 6 pub types)
